@@ -14,9 +14,15 @@ Read a pull request locally.
 workforce-gateway --config settings.local.toml --profile example pr 28
 ```
 
+Read the CI of the commit at the head of the default branch. The profile's `default_branch` is used when set; otherwise the gateway asks GitHub for the repository's default branch. This read needs only Metadata, Checks, and Commit statuses.
+
+```text
+workforce-gateway --config settings.local.toml --profile example ci
+```
+
 ## Use from an MCP client
 
-Set your client's local stdio server command to the installed `workforce-gateway` executable. Give it `--config` and the absolute config path, `--profile` and the profile name, then `serve`. Configure the client to expose `pull_request_status` for this server.
+Set your client's local stdio server command to the installed `workforce-gateway` executable. Give it `--config` and the absolute config path, `--profile` and the profile name, then `serve`. Configure the client to expose `pull_request_status` (takes a PR number) and `default_branch_status` (takes no arguments) for this server.
 
 The gateway verifies the App, scopes a temporary installation token to the configured repository and read permissions, reads the PR and the checks for the returned head SHA, then revokes the token. Check visibility is scoped to the PR’s base repository. The response does not include branch protection or merge readiness.
 

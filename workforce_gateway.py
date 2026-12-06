@@ -16,7 +16,11 @@ import requests
 from git_fetch import FetchError, plan_fetch, stage_fetch, update_cached_branch
 
 API = "https://api.github.com"
+VERSION = "0.3.0"
 SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
+CI_SCOPES = {name: "read" for name in ("metadata", "checks", "statuses")}
+BRANCH = r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 TOOL = {
     "name": "pull_request_status",
     "description": "Read a pull request and its head commit CI from the configured repository.",
@@ -26,7 +30,13 @@ TOOL = {
         "required": ["number"],
         "additionalProperties": False,
     },
-    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    "annotations": READ_ONLY,
+}
+CI_TOOL = {
+    "name": "default_branch_status",
+    "description": "Read the CI of the commit at the head of the configured repository's default branch.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "annotations": READ_ONLY,
 }
 PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
@@ -122,27 +132,57 @@ class GitHub:
             ):
                 raise GatewayError("GitHub returned an unexpected PR or head commit.")
             commit = f"{endpoint}/commits/{head['sha']}"
-            runs = []
-            for page in range(1, 101):
-                checks = self.request(
-                    "GET", f"{commit}/check-runs", token,
-                    params={"filter": "latest", "per_page": 100, "page": page},
-                )
-                batch = checks["check_runs"]
-                runs.extend(
-                    {field: item[field] for field in ("name", "status", "conclusion")}
-                    for item in batch
-                )
-                if len(batch) < 100 or len(runs) >= checks["total_count"]:
-                    break
-            else:
-                raise GatewayError("Too many check runs to return a complete result.")
+            runs = self.check_runs(commit, token)
             status = self.request("GET", f"{commit}/status", token, params={"per_page": 1})
         return {
             "repository": repository, "github_actor": self.config["app_slug"] + "[bot]",
             "number": number, "title": pr["title"], "state": pr["state"],
             "draft": pr["draft"], "merged": pr["merged"], "url": pr["html_url"],
             "head_sha": head["sha"], "check_runs": runs,
+            "commit_status": status["state"] if status["total_count"] else None,
+        }
+
+    def check_runs(self, commit, token):
+        """Every latest check run for one commit endpoint, page by page."""
+        runs = []
+        for page in range(1, 101):
+            checks = self.request(
+                "GET", f"{commit}/check-runs", token,
+                params={"filter": "latest", "per_page": 100, "page": page},
+            )
+            batch = checks["check_runs"]
+            runs.extend(
+                {field: item[field] for field in ("name", "status", "conclusion")}
+                for item in batch
+            )
+            if len(batch) < 100 or len(runs) >= checks["total_count"]:
+                return runs
+        raise GatewayError("Too many check runs to return a complete result.")
+
+    def default_branch_status(self):
+        """CI for the head commit of the default branch.
+
+        The combined-status call resolves the branch to one exact SHA, and the
+        check runs are read for that SHA, so both halves describe one commit
+        even if the branch moves in between.
+        """
+        repository = self.config["repository"]
+        endpoint = f"/repos/{repository}"
+        with self.read_token(CI_SCOPES) as token:
+            branch = self.config.get("default_branch")
+            if branch is None:
+                branch = self.request("GET", endpoint, token)["default_branch"]
+            if not isinstance(branch, str) or not re.fullmatch(BRANCH, branch) or ".." in branch:
+                raise GatewayError("The default branch name is not valid.")
+            status = self.request("GET", f"{endpoint}/commits/{branch}/status", token, params={"per_page": 1})
+            sha = status.get("sha") or ""
+            if not re.fullmatch(r"[a-fA-F0-9]{40}", sha):
+                raise GatewayError("GitHub returned an unexpected branch head commit.")
+            runs = self.check_runs(f"{endpoint}/commits/{sha}", token)
+        return {
+            "repository": repository, "github_actor": self.config["app_slug"] + "[bot]",
+            "branch": branch, "head_sha": sha,
+            "url": f"https://github.com/{repository}/commit/{sha}", "check_runs": runs,
             "commit_status": status["state"] if status["total_count"] else None,
         }
 
@@ -161,19 +201,29 @@ def rpc(message, gateway):
         version = params.get("protocolVersion")
         response["result"] = {
             "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[-1],
-            "capabilities": {"tools": {}}, "serverInfo": {"name": "workforce-gateway", "version": "0.2.0"},
+            "capabilities": {"tools": {}}, "serverInfo": {"name": "workforce-gateway", "version": VERSION},
         }
     elif method == "ping":
         response["result"] = {}
     elif method == "tools/list":
-        response["result"] = {"tools": [TOOL]}
+        response["result"] = {"tools": [TOOL, CI_TOOL]}
     elif method == "tools/call":
         arguments = params.get("arguments", {})
-        if params.get("name") != TOOL["name"] or not isinstance(arguments, dict) or set(arguments) != {"number"}:
-            response["error"] = {"code": -32602, "message": "Supply the pull request number to the read tool."}
+        name = params.get("name")
+        if not isinstance(arguments, dict):
+            read = None
+        elif name == TOOL["name"] and set(arguments) == {"number"}:
+            read = lambda: gateway.pull_request(arguments["number"])
+        elif name == CI_TOOL["name"] and not arguments:
+            read = gateway.default_branch_status
+        else:
+            read = None
+        if read is None:
+            response["error"] = {"code": -32602, "message": "Supply a PR number to pull_request_status, "
+                                                            "or no arguments to default_branch_status."}
         else:
             try:
-                text, failed = json.dumps(gateway.pull_request(arguments["number"]), indent=2), False
+                text, failed = json.dumps(read(), indent=2), False
             except GatewayError as error:
                 text, failed = str(error), True
             except Exception:
@@ -225,7 +275,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     pr = commands.add_parser("pr", help="Read a pull request and its head commit CI")
     pr.add_argument("number", type=int)
-    commands.add_parser("serve", help="Serve the read tool over stdio")
+    commands.add_parser("ci", help="Read the CI of the default branch's head commit")
+    commands.add_parser("serve", help="Serve the read tools over stdio")
     fetch = commands.add_parser("fetch", help="Preview or approve a default-branch fetch")
     fetch.add_argument("--execute", action="store_true", help="Ask for interactive download approval")
     args = parser.parse_args()
@@ -233,6 +284,8 @@ def main():
         gateway = GitHub(read_config(args.config, args.profile))
         if args.command == "pr":
             print(json.dumps(gateway.pull_request(args.number), indent=2))
+        elif args.command == "ci":
+            print(json.dumps(gateway.default_branch_status(), indent=2))
         elif args.command == "fetch":
             refresh_default(gateway, args.execute)
         else:
