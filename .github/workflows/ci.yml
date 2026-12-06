@@ -97,10 +97,14 @@ jobs:
               if FORBIDDEN_CREDIT.search(body):
                   errors.append(f"{sha[:12]}: remove tool/AI credit lines from the commit message.")
               if is_bot:
-                  if set(co_authors) != {REQUIRED_OWNER}:
+                  # GitHub squash merges append the bot's own author line as a Co-authored-by trailer.
+                  allowed = {REQUIRED_OWNER, f"{name} <{email}>"}
+                  co_set = set(co_authors)
+                  if REQUIRED_OWNER not in co_set or not co_set.issubset(allowed):
                       errors.append(
-                          f"{sha[:12]} ({name}): bot commits must include only "
-                          f"'Co-Authored-By: {REQUIRED_OWNER}' (found: {co_authors or 'none'})."
+                          f"{sha[:12]} ({name}): bot commits must include "
+                          f"'Co-Authored-By: {REQUIRED_OWNER}' and no other co-authors "
+                          f"(found: {co_authors or 'none'})."
                       )
               else:
                   if co_authors:
