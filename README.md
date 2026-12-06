@@ -1,6 +1,6 @@
 # Workforce Gateway
 
-Workforce Gateway is a local command-line tool and MCP server for reading a GitHub pull request and the CI signals visible on its head commit. Each named profile selects one GitHub App installation and repository. Each running server stays bound to that profile. The MCP tool takes a PR number.
+Workforce Gateway is a local command-line tool and MCP server for reading a GitHub pull request and the CI signals visible on its head commit. With a profile's explicit opt-in, the command line can also push a feature branch and open a draft pull request, each after approval typed in a terminal. Each named profile selects one GitHub App installation and repository. Each running server stays bound to that profile. The MCP tool takes a PR number.
 
 ## Setup
 
@@ -47,6 +47,22 @@ workforce-gateway --config settings.local.toml --profile example configure-git
 The gateway reads the App's bot account from GitHub with a metadata-only token and shows the name (`<app_slug>[bot]`) and the noreply email for that account. Rerun with `--execute` to save them as the checkout's `user.name` and `user.email`. Using the App login as the name lets GitHub link the commits to the bot account, and a squash merge of the bot's pull request doesn't add a co-author line.
 
 It changes only local Git settings and never writes to GitHub. In a repository with more than one worktree it saves per-worktree settings, so other checkouts keep their own identity. Turn those on first with `git config extensions.worktreeConfig true`. It won't overwrite a different name or email that is already set. After saving, it checks the author and committer a commit would actually get, and reports an environment override such as `GIT_AUTHOR_NAME`. This command is not exposed to MCP clients.
+
+## Push a feature branch and open a draft PR
+
+Writes are off until a profile sets `allow_push = true`, with `workspace` and `default_branch`. The App also needs Contents write (and Pull requests write for draft PRs). Commit on a feature branch in the checkout, then preview.
+
+```text
+workforce-gateway --config settings.local.toml --profile example push
+workforce-gateway --config settings.local.toml --profile example draft-pr --title "Added a feature" --body-file pr.md
+```
+
+Rerun either command with `--execute`. It asks you to type `PUSH <repository> <branch> <commit>` or `DRAFT <repository> <branch>` in an interactive terminal; anything else cancels before a token exists.
+
+- **Push** sends exactly the previewed commit of the checked-out branch and then confirms on GitHub that the branch points at it. It never pushes the default branch, a detached HEAD or with force. It refuses agent instruction files, handoff notes, local settings and key files (`.pem`, `.key`, and similar) anywhere in the pushed tree or its new commits. It runs the checkout's `pre-push` hook offline first, and stops if the branch changed since the preview. The token is scoped to Contents write, plus Workflows write only when the branch changes `.github/workflows/`, and Git receives it in a header inside a temporary repository, so hooks and the checkout's configuration never see it.
+- **Draft PR** opens a draft from the pushed branch into the default branch only if GitHub's branch is at your local commit. If a matching draft is already open, it reports that one instead of opening another, and it checks that the PR GitHub returns is a draft by the App for that branch and commit.
+
+Both revoke their token when they finish or fail. Neither is exposed to MCP clients.
 
 All credentials remain in the operator's local environment. The MCP server exposes read tools only. An operator who gives an agent unrestricted access to the same local account needs separate operating-system isolation for the private key.
 
