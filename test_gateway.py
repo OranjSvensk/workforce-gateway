@@ -1,8 +1,8 @@
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
-from workforce_gateway import GatewayError, GitHub, SCOPES, rpc
+from workforce_gateway import GatewayError, GitHub, SCOPES, read_config, rpc
 
 
 class ReadGatewayTests(unittest.TestCase):
@@ -63,3 +63,46 @@ class ReadGatewayTests(unittest.TestCase):
         with patch.object(self.github, "pull_request") as read:
             self.assertEqual(rpc(msg, self.github)["error"]["code"], -32602)
             read.assert_not_called()
+
+
+class ProfileTests(unittest.TestCase):
+    def test_multiple_profiles_require_selection_and_keep_their_own_settings(self):
+        settings = b"""
+[profiles.first]
+repository = "example-org/first"
+app_slug = "example-reader"
+app_id = 123
+installation_id = 456
+private_key = "first.pem"
+
+[profiles.second]
+repository = "example-org/second"
+app_slug = "example-reviewer"
+app_id = 124
+installation_id = 457
+private_key = "second.pem"
+workspace = "second-checkout"
+default_branch = "main"
+"""
+        path = Path("config/settings.local.toml")
+        with patch.object(Path, "open", mock_open(read_data=settings)):
+            with self.assertRaisesRegex(GatewayError, "--profile"):
+                read_config(path)
+            first = read_config(path, "first")
+            second = read_config(path, "second")
+        self.assertEqual(first["repository"], "example-org/first")
+        self.assertEqual(second["repository"], "example-org/second")
+        self.assertEqual(second["private_key"], path.parent.resolve() / "second.pem")
+        self.assertEqual(second["workspace"], path.parent.resolve() / "second-checkout")
+
+    def test_single_github_section_remains_compatible(self):
+        settings = b"""
+[github]
+repository = "example-org/first"
+app_slug = "example-reader"
+app_id = 123
+installation_id = 456
+private_key = "first.pem"
+"""
+        with patch.object(Path, "open", mock_open(read_data=settings)):
+            self.assertEqual(read_config(Path("settings.local.toml"))["repository"], "example-org/first")

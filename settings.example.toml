@@ -1,7 +1,10 @@
-[github]
+[profiles.example]
 repository = "example-org/example-repository"
 app_slug = "example-read-app"
 app_id = 0
 installation_id = 0
 # Keep the real PEM outside the source checkout.
 private_key = "../private/example-app.pem"
+# These are required for fetch. PR and CI reads only need the App settings.
+workspace = "../example-repository"
+default_branch = "main"

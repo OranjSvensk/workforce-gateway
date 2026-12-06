@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 import sys
 import time
@@ -11,6 +12,8 @@ import tomllib
 
 import jwt
 import requests
+
+from git_fetch import FetchError, plan_fetch, stage_fetch, update_cached_branch
 
 API = "https://api.github.com"
 SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
@@ -32,9 +35,20 @@ class GatewayError(Exception):
     """An error safe to show to a caller."""
 
 
-def read_config(path):
+def read_config(path, profile=None):
     with path.open("rb") as file:
-        config = tomllib.load(file)["github"]
+        settings = tomllib.load(file)
+    if profile is not None or "profiles" in settings:
+        profiles = settings.get("profiles", {})
+        if profile is None:
+            if len(profiles) != 1:
+                raise GatewayError("Use --profile to select a repository.")
+            profile = next(iter(profiles))
+        if profile not in profiles:
+            raise GatewayError("The requested profile does not exist.")
+        config = dict(profiles[profile])
+    else:
+        config = dict(settings["github"])
     names = (("repository", r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"), ("app_slug", r"[a-z0-9-]+"))
     for field, pattern in names:
         value = config.get(field)
@@ -46,7 +60,9 @@ def read_config(path):
         value = config.get(field)
         if type(value) is not int or value < 1:
             raise GatewayError(f"Set a positive {field} in the local configuration.")
-    config["private_key"] = path.parent / config["private_key"]
+    config["private_key"] = (path.parent / config["private_key"]).resolve()
+    if "workspace" in config:
+        config["workspace"] = (path.parent / config["workspace"]).resolve()
     return config
 
 
@@ -68,7 +84,7 @@ class GitHub:
         return response.json() if response.content else {}
 
     @contextmanager
-    def read_token(self):
+    def read_token(self, scopes=SCOPES):
         config = self.config
         now = int(time.time())
         claims = {"iat": now - 60, "exp": now + 540, "iss": str(config["app_id"])}
@@ -83,7 +99,7 @@ class GitHub:
             raise GatewayError("The installation belongs to a different account.")
         session = self.request(
             "POST", installation_path + "/access_tokens", signed,
-            json={"repositories": [repository], "permissions": SCOPES},
+            json={"repositories": [repository], "permissions": scopes},
         )
         token = session["token"]
         try:
@@ -145,7 +161,7 @@ def rpc(message, gateway):
         version = params.get("protocolVersion")
         response["result"] = {
             "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[-1],
-            "capabilities": {"tools": {}}, "serverInfo": {"name": "workforce-gateway", "version": "0.1.0"},
+            "capabilities": {"tools": {}}, "serverInfo": {"name": "workforce-gateway", "version": "0.2.0"},
         }
     elif method == "ping":
         response["result"] = {}
@@ -168,18 +184,57 @@ def rpc(message, gateway):
     return response
 
 
+def refresh_default(gateway, execute=False):
+    config = gateway.config
+    workspace = config.get("workspace")
+    branch = config.get("default_branch")
+    if workspace is None or not isinstance(branch, str) or not branch:
+        raise GatewayError("Set workspace and default_branch in this profile to use fetch.")
+    plan = plan_fetch(workspace, config["repository"], branch)
+    print(f"Repository: {plan.repository}")
+    print(f"App: {config['app_slug']}[bot]")
+    print(f"Cached ref: {plan.tracking} ({plan.previous or 'none'})")
+    if not execute:
+        print("Local preview only. Use --execute to approve the download in a terminal.")
+        return
+    if not sys.stdin.isatty():
+        raise GatewayError("Fetch approval requires an interactive terminal.")
+    phrase = f"FETCH {plan.repository} {branch}"
+    try:
+        approved = input(f"Type {phrase} to approve: ").strip()
+    except EOFError as error:
+        raise GatewayError("Fetch cancelled without approval.") from error
+    if approved != phrase:
+        print("Fetch cancelled.")
+        return
+
+    with TemporaryDirectory(prefix="workforce-fetch-") as directory:
+        with gateway.read_token({"metadata": "read", "contents": "read"}) as token:
+            info = gateway.request("GET", f"/repos/{plan.repository}", token)
+            if info["full_name"].casefold() != plan.repository.casefold() or info["default_branch"] != branch:
+                raise GatewayError("GitHub reported a different repository or default branch.")
+            transport = stage_fetch(plan, Path(directory), token)
+        head, ahead, behind = update_cached_branch(plan, transport)
+    print(f"Cached {plan.tracking} at {head[:12]}. Local HEAD: ahead {ahead}, behind {behind}.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--profile", help="Select a named repository profile")
     commands = parser.add_subparsers(dest="command", required=True)
     pr = commands.add_parser("pr", help="Read a pull request and its head commit CI")
     pr.add_argument("number", type=int)
     commands.add_parser("serve", help="Serve the read tool over stdio")
+    fetch = commands.add_parser("fetch", help="Preview or approve a default-branch fetch")
+    fetch.add_argument("--execute", action="store_true", help="Ask for interactive download approval")
     args = parser.parse_args()
     try:
-        gateway = GitHub(read_config(args.config))
+        gateway = GitHub(read_config(args.config, args.profile))
         if args.command == "pr":
             print(json.dumps(gateway.pull_request(args.number), indent=2))
+        elif args.command == "fetch":
+            refresh_default(gateway, args.execute)
         else:
             for line in sys.stdin.buffer:
                 try:
@@ -191,7 +246,7 @@ def main():
                     response = rpc(message, gateway)
                 if response is not None:
                     print(json.dumps(response, ensure_ascii=True), flush=True)
-    except GatewayError as error:
+    except (GatewayError, FetchError) as error:
         print(str(error), file=sys.stderr)
         return 1
     except Exception:
