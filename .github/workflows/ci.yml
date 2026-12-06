@@ -1,7 +1,7 @@
 name: CI
 
-# Runs the tests, a secret scan and a private-file check on every pull request
-# and every push to main.
+# Runs the tests, a secret scan, a private-file check, and a commit-attribution
+# check on every pull request and every push to main.
 
 on:
   pull_request:
@@ -56,6 +56,66 @@ jobs:
             printf '%s\n' $ignored $private
             exit 1
           fi
+
+      - name: Check commit attribution
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          REQUIRED_OWNER = "Ryan V. <329866350+OranjSvensk@users.noreply.github.com>"
+          CO_AUTHOR = re.compile(r"(?im)^co-authored-by:\s*(.+?)\s*$")
+          FORBIDDEN_CREDIT = re.compile(r"(?im)^(claude-session:|generated\s+with\b)")
+
+          event = os.environ.get("EVENT_NAME", "")
+          if event == "pull_request":
+              rev_args = [f"{os.environ['PR_BASE']}..{os.environ['PR_HEAD']}"]
+          elif event == "push":
+              before = os.environ.get("PUSH_BEFORE", "")
+              sha = os.environ["PUSH_SHA"]
+              rev_args = [f"{before}..{sha}"] if before and set(before) != {"0"} else ["-n", "1", sha]
+          else:
+              rev_args = ["-n", "1", "HEAD"]
+
+          shas = subprocess.check_output(
+              ["git", "rev-list", "--no-merges", *rev_args], text=True
+          ).splitlines()
+
+          errors = []
+          for sha in shas:
+              meta = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%an%x00%ae%x00%B", sha], text=True
+              )
+              name, email, body = meta.split("\x00", 2)
+              is_bot = name.endswith("[bot]") or "[bot]@users.noreply.github.com" in email.lower()
+              co_authors = [m.group(1).strip() for m in CO_AUTHOR.finditer(body)]
+              if FORBIDDEN_CREDIT.search(body):
+                  errors.append(f"{sha[:12]}: remove tool/AI credit lines from the commit message.")
+              if is_bot:
+                  if set(co_authors) != {REQUIRED_OWNER}:
+                      errors.append(
+                          f"{sha[:12]} ({name}): bot commits must include only "
+                          f"'Co-Authored-By: {REQUIRED_OWNER}' (found: {co_authors or 'none'})."
+                      )
+              else:
+                  if co_authors:
+                      errors.append(
+                          f"{sha[:12]} ({name}): owner commits must not include Co-Authored-By lines "
+                          f"(found: {co_authors})."
+                      )
+
+          if errors:
+              print("Commit attribution check failed:")
+              for err in errors:
+                  print(f"  - {err}")
+              sys.exit(1)
+          print(f"Checked {len(shas)} commit(s): attribution OK.")
+          PY
 
       - name: Install gitleaks (checksum verified)
         run: |
