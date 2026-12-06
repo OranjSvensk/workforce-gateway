@@ -1,0 +1,204 @@
+"""Read GitHub pull requests and CI through a locally configured App."""
+
+import argparse
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import re
+import sys
+import time
+import tomllib
+
+import jwt
+import requests
+
+API = "https://api.github.com"
+SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
+TOOL = {
+    "name": "pull_request_status",
+    "description": "Read a pull request and its head commit CI from the configured repository.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"number": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
+        "required": ["number"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+}
+PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+
+
+class GatewayError(Exception):
+    """An error safe to show to a caller."""
+
+
+def read_config(path):
+    with path.open("rb") as file:
+        config = tomllib.load(file)["github"]
+    names = (("repository", r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"), ("app_slug", r"[a-z0-9-]+"))
+    for field, pattern in names:
+        value = config.get(field)
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise GatewayError(f"Set a valid GitHub {field} in the local configuration.")
+    if config["repository"].split("/")[-1] in {".", ".."}:
+        raise GatewayError("Set a valid GitHub repository name.")
+    for field in ("app_id", "installation_id"):
+        value = config.get(field)
+        if type(value) is not int or value < 1:
+            raise GatewayError(f"Set a positive {field} in the local configuration.")
+    config["private_key"] = path.parent / config["private_key"]
+    return config
+
+
+class GitHub:
+    def __init__(self, config):
+        self.config = config
+        self.http = requests.Session()
+        self.http.trust_env = False
+
+    def request(self, method, path, token, **kwargs):
+        response = self.http.request(
+            method, API + path, allow_redirects=False, timeout=20,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28"},
+            **kwargs,
+        )
+        if not 200 <= response.status_code < 300:
+            raise GatewayError(f"GitHub returned HTTP {response.status_code} for {method} {path}.")
+        return response.json() if response.content else {}
+
+    @contextmanager
+    def read_token(self):
+        config = self.config
+        now = int(time.time())
+        claims = {"iat": now - 60, "exp": now + 540, "iss": str(config["app_id"])}
+        signed = jwt.encode(claims, config["private_key"].read_bytes(), algorithm="RS256")
+        app = self.request("GET", "/app", signed)
+        if app["id"] != config["app_id"] or app["slug"] != config["app_slug"]:
+            raise GatewayError("The private key does not match the configured GitHub App.")
+        organization, repository = config["repository"].split("/")
+        installation_path = f"/app/installations/{config['installation_id']}"
+        installation = self.request("GET", installation_path, signed)
+        if installation["account"]["login"].casefold() != organization.casefold():
+            raise GatewayError("The installation belongs to a different account.")
+        session = self.request(
+            "POST", installation_path + "/access_tokens", signed,
+            json={"repositories": [repository], "permissions": SCOPES},
+        )
+        token = session["token"]
+        try:
+            yield token
+        finally:
+            self.request("DELETE", "/installation/token", token)
+
+    def pull_request(self, number):
+        if type(number) is not int or not 1 <= number <= 2147483647:
+            raise GatewayError("Use a positive pull request number.")
+        repository = self.config["repository"]
+        endpoint = f"/repos/{repository}"
+        with self.read_token() as token:
+            pr = self.request("GET", f"{endpoint}/pulls/{number}", token)
+            head = pr["head"]
+            if (
+                pr["number"] != number
+                or pr["base"]["repo"]["full_name"].casefold() != repository.casefold()
+                or not re.fullmatch(r"[a-fA-F0-9]{40}", head["sha"])
+            ):
+                raise GatewayError("GitHub returned an unexpected PR or head commit.")
+            commit = f"{endpoint}/commits/{head['sha']}"
+            runs = []
+            for page in range(1, 101):
+                checks = self.request(
+                    "GET", f"{commit}/check-runs", token,
+                    params={"filter": "latest", "per_page": 100, "page": page},
+                )
+                batch = checks["check_runs"]
+                runs.extend(
+                    {field: item[field] for field in ("name", "status", "conclusion")}
+                    for item in batch
+                )
+                if len(batch) < 100 or len(runs) >= checks["total_count"]:
+                    break
+            else:
+                raise GatewayError("Too many check runs to return a complete result.")
+            status = self.request("GET", f"{commit}/status", token, params={"per_page": 1})
+        return {
+            "repository": repository, "github_actor": self.config["app_slug"] + "[bot]",
+            "number": number, "title": pr["title"], "state": pr["state"],
+            "draft": pr["draft"], "merged": pr["merged"], "url": pr["html_url"],
+            "head_sha": head["sha"], "check_runs": runs,
+            "commit_status": status["state"] if status["total_count"] else None,
+        }
+
+
+def rpc(message, gateway):
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+    if "id" not in message:
+        return None
+    response = {"jsonrpc": "2.0", "id": message["id"]}
+    params = message.get("params", {})
+    method = message.get("method")
+    if not isinstance(params, dict):
+        response["error"] = {"code": -32602, "message": "Invalid parameters"}
+    elif method == "initialize":
+        version = params.get("protocolVersion")
+        response["result"] = {
+            "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[-1],
+            "capabilities": {"tools": {}}, "serverInfo": {"name": "workforce-gateway", "version": "0.1.0"},
+        }
+    elif method == "ping":
+        response["result"] = {}
+    elif method == "tools/list":
+        response["result"] = {"tools": [TOOL]}
+    elif method == "tools/call":
+        arguments = params.get("arguments", {})
+        if params.get("name") != TOOL["name"] or not isinstance(arguments, dict) or set(arguments) != {"number"}:
+            response["error"] = {"code": -32602, "message": "Supply the pull request number to the read tool."}
+        else:
+            try:
+                text, failed = json.dumps(gateway.pull_request(arguments["number"]), indent=2), False
+            except GatewayError as error:
+                text, failed = str(error), True
+            except Exception:
+                text, failed = "GitHub could not be read. Check the local App setup.", True
+            response["result"] = {"content": [{"type": "text", "text": text}], "isError": failed}
+    else:
+        response["error"] = {"code": -32601, "message": "Unknown method"}
+    return response
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    pr = commands.add_parser("pr", help="Read a pull request and its head commit CI")
+    pr.add_argument("number", type=int)
+    commands.add_parser("serve", help="Serve the read tool over stdio")
+    args = parser.parse_args()
+    try:
+        gateway = GitHub(read_config(args.config))
+        if args.command == "pr":
+            print(json.dumps(gateway.pull_request(args.number), indent=2))
+        else:
+            for line in sys.stdin.buffer:
+                try:
+                    message = json.loads(line)
+                except (ValueError, UnicodeError):
+                    response = {"jsonrpc": "2.0", "id": None,
+                                "error": {"code": -32700, "message": "Parse error"}}
+                else:
+                    response = rpc(message, gateway)
+                if response is not None:
+                    print(json.dumps(response, ensure_ascii=True), flush=True)
+    except GatewayError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except Exception:
+        print("The gateway could not complete the operation. Check the local configuration.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

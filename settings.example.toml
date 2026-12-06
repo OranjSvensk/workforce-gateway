@@ -1,0 +1,7 @@
+[github]
+repository = "example-org/example-repository"
+app_slug = "example-read-app"
+app_id = 0
+installation_id = 0
+# Keep the real PEM outside the source checkout.
+private_key = "../private/example-app.pem"
