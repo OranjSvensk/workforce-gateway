@@ -16,12 +16,15 @@ import requests
 
 from git_fetch import FetchError, plan_fetch, stage_fetch, update_cached_branch
 from git_identity import Identity, IdentityError, apply_identity, plan_identity
+from git_push import PushError, plan_push, run_pre_push, send_commit, touches_workflows
 
 API = "https://api.github.com"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
 CI_SCOPES = {name: "read" for name in ("metadata", "checks", "statuses")}
 METADATA_SCOPE = {"metadata": "read"}
+PUSH_SCOPES = {"metadata": "read", "contents": "write"}
+DRAFT_SCOPES = {"metadata": "read", "contents": "read", "pull_requests": "write"}
 BRANCH = r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 TOOL = {
@@ -73,6 +76,8 @@ def read_config(path, profile=None):
         value = config.get(field)
         if type(value) is not int or value < 1:
             raise GatewayError(f"Set a positive {field} in the local configuration.")
+    if type(config.setdefault("allow_push", False)) is not bool:
+        raise GatewayError("Set allow_push to true or false in the local configuration.")
     config["private_key"] = (path.parent / config["private_key"]).resolve()
     if "workspace" in config:
         config["workspace"] = (path.parent / config["workspace"]).resolve()
@@ -97,7 +102,8 @@ class GitHub:
         return response.json() if response.content else {}
 
     @contextmanager
-    def read_token(self, scopes=SCOPES):
+    def installation_token(self, scopes=SCOPES):
+        """A token for the one configured repository with exactly these permissions, revoked on exit."""
         config = self.config
         now = int(time.time())
         claims = {"iat": now - 60, "exp": now + 540, "iss": str(config["app_id"])}
@@ -119,6 +125,8 @@ class GitHub:
             yield token
         finally:
             self.request("DELETE", "/installation/token", token)
+
+    read_token = installation_token
 
     def bot_identity(self):
         """The App's bot account as a Git identity, read with a metadata-only token."""
@@ -304,6 +312,127 @@ def configure_git(gateway, execute=False):
     print(f"Verified Git author and committer: {identity.name} <{identity.email}>")
 
 
+def approve(phrase, action):
+    """Ask for the exact phrase in an interactive terminal. Returns False if it wasn't typed."""
+    if not sys.stdin.isatty():
+        raise GatewayError(f"{action} approval requires an interactive terminal.")
+    try:
+        typed = input(f"Type {phrase} to approve: ").strip()
+    except EOFError as error:
+        raise GatewayError(f"{action} cancelled without approval.") from error
+    if typed != phrase:
+        print(f"{action} cancelled.")
+        return False
+    return True
+
+
+def write_plan(gateway):
+    """The checked push plan for this profile, or a refusal if writes are off or unset."""
+    config = gateway.config
+    if config.get("allow_push") is not True:
+        raise GatewayError("Writes are off for this profile. Set allow_push = true to use push and draft-pr.")
+    workspace, default = config.get("workspace"), config.get("default_branch")
+    if workspace is None or not isinstance(default, str) or not default:
+        raise GatewayError("Set workspace and default_branch in this profile to use push and draft-pr.")
+    return plan_push(workspace, config["repository"], default)
+
+
+def check_repository(gateway, plan, token):
+    info = gateway.request("GET", f"/repos/{plan.repository}", token)
+    if info["full_name"].casefold() != plan.repository.casefold() or info["default_branch"] != plan.default:
+        raise GatewayError("GitHub reported a different repository or default branch.")
+
+
+def remote_head(gateway, plan, token):
+    path = f"/repos/{plan.repository}/git/ref/heads/{quote(plan.branch, safe='/')}"
+    ref = gateway.request("GET", path, token)
+    if ref.get("ref") != plan.ref:
+        raise GatewayError("GitHub returned a different branch.")
+    return ref["object"]["sha"]
+
+
+def push_branch(gateway, execute=False):
+    plan = write_plan(gateway)
+    workflows = touches_workflows(plan)
+    print(f"Repository: {plan.repository}")
+    print(f"App: {gateway.config['app_slug']}[bot]")
+    print(f"Branch: {plan.branch}")
+    print(f"Commit: {plan.head}")
+    print(f"Checkout: {plan.workspace}")
+    if workflows:
+        print("Changes .github/workflows/, so the token will also ask for Workflows write.")
+    if not execute:
+        print("Local preview only. Use --execute to approve the push in a terminal.")
+        return
+    if not approve(f"PUSH {plan.repository} {plan.branch} {plan.head[:12]}", "Push"):
+        return
+    scopes = {**PUSH_SCOPES, **({"workflows": "write"} if workflows else {})}
+    with TemporaryDirectory(prefix="workforce-push-") as directory:
+        scratch = Path(directory)
+        run_pre_push(plan, scratch)
+        if write_plan(gateway) != plan:
+            raise GatewayError("The branch changed after the preview. Preview it again.")
+        with gateway.installation_token(scopes) as token:
+            check_repository(gateway, plan, token)
+            send_commit(plan, scratch, token)
+            if remote_head(gateway, plan, token) != plan.head:
+                raise GatewayError("GitHub doesn't show the pushed commit on the branch. Check it before retrying.")
+    print(f"Pushed {plan.head[:12]} to {plan.branch}. Temporary token revoked.")
+
+
+def matching_pr(pr, plan, actor):
+    """The PR's number, if it is the open draft for exactly this branch, commit and App."""
+    number = pr.get("number")
+    if (type(number) is not int or number < 1 or pr.get("draft") is not True or pr.get("state") != "open"
+            or pr["user"]["login"].casefold() != actor.casefold()
+            or pr["head"]["ref"] != plan.branch or pr["head"]["sha"] != plan.head
+            or pr["base"]["ref"] != plan.default
+            or pr["head"]["repo"]["full_name"].casefold() != plan.repository.casefold()
+            or pr["base"]["repo"]["full_name"].casefold() != plan.repository.casefold()):
+        raise GatewayError("The PR on GitHub doesn't match this draft's App, branch and commit. Check it there.")
+    return number
+
+
+def draft_pull_request(gateway, title, body="", execute=False):
+    plan = write_plan(gateway)
+    title = title.strip()
+    if not title or "\n" in title or "\r" in title or len(title) > 256:
+        raise GatewayError("Use a single-line PR title of up to 256 characters.")
+    if len(body) > 60000:
+        raise GatewayError("The PR description is too long.")
+    actor = f"{gateway.config['app_slug']}[bot]"
+    print(f"Repository: {plan.repository}")
+    print(f"App: {actor}")
+    print(f"Draft PR: {plan.branch} into {plan.default} at {plan.head}")
+    print(f"Title: {title}")
+    if body:
+        print(body)
+    if not execute:
+        print("Local preview only. Use --execute to approve the draft PR in a terminal.")
+        return
+    if not approve(f"DRAFT {plan.repository} {plan.branch}", "Draft PR"):
+        return
+    owner = plan.repository.split("/")[0]
+    endpoint = f"/repos/{plan.repository}"
+    with gateway.installation_token(DRAFT_SCOPES) as token:
+        check_repository(gateway, plan, token)
+        if remote_head(gateway, plan, token) != plan.head:
+            raise GatewayError("The branch on GitHub isn't at your local commit. Push it first.")
+        existing = gateway.request("GET", f"{endpoint}/pulls", token, params={
+            "state": "open", "head": f"{owner}:{plan.branch}", "base": plan.default, "per_page": 2})
+        if existing:
+            if len(existing) != 1:
+                raise GatewayError("More than one open PR matches this branch. Review them on GitHub.")
+            number = matching_pr(existing[0], plan, actor)
+            print(f"Already open: https://github.com/{plan.repository}/pull/{number}")
+        else:
+            created = gateway.request("POST", f"{endpoint}/pulls", token, json={
+                "title": title, "body": body, "head": plan.branch, "base": plan.default, "draft": True})
+            number = matching_pr(created, plan, actor)
+            print(f"Created draft PR: https://github.com/{plan.repository}/pull/{number}")
+    print("Temporary token revoked.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -318,6 +447,12 @@ def main():
     identity = commands.add_parser(
         "configure-git", help="Preview or set the checkout's Git author to the App's bot account")
     identity.add_argument("--execute", action="store_true", help="Save the Git settings in the checkout")
+    push = commands.add_parser("push", help="Preview or approve a push of the checked-out feature branch")
+    push.add_argument("--execute", action="store_true", help="Ask for interactive push approval")
+    draft = commands.add_parser("draft-pr", help="Preview or approve a draft PR for the pushed feature branch")
+    draft.add_argument("--title", required=True)
+    draft.add_argument("--body-file", type=Path, help="Read the description from a UTF-8 file")
+    draft.add_argument("--execute", action="store_true", help="Ask for interactive draft PR approval")
     args = parser.parse_args()
     try:
         gateway = GitHub(read_config(args.config, args.profile))
@@ -329,6 +464,11 @@ def main():
             refresh_default(gateway, args.execute)
         elif args.command == "configure-git":
             configure_git(gateway, args.execute)
+        elif args.command == "push":
+            push_branch(gateway, args.execute)
+        elif args.command == "draft-pr":
+            body = args.body_file.read_text(encoding="utf-8") if args.body_file else ""
+            draft_pull_request(gateway, args.title, body, args.execute)
         else:
             for line in sys.stdin.buffer:
                 try:
@@ -340,7 +480,7 @@ def main():
                     response = rpc(message, gateway)
                 if response is not None:
                     print(json.dumps(response, ensure_ascii=True), flush=True)
-    except (GatewayError, FetchError, IdentityError) as error:
+    except (GatewayError, FetchError, IdentityError, PushError) as error:
         print(str(error), file=sys.stderr)
         return 1
     except Exception:

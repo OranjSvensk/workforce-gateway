@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import Mock, mock_open, patch
 
 from git_identity import Identity, IdentityError, apply_identity, plan_identity
-from workforce_gateway import (CI_SCOPES, METADATA_SCOPE, GatewayError, GitHub, SCOPES,
-                               configure_git, read_config, rpc)
+from git_push import PushError, plan_push, private_path, touches_workflows
+from workforce_gateway import (CI_SCOPES, DRAFT_SCOPES, METADATA_SCOPE, PUSH_SCOPES, GatewayError, GitHub,
+                               SCOPES, configure_git, draft_pull_request, push_branch, read_config, rpc)
 
 
 class ReadGatewayTests(unittest.TestCase):
@@ -285,3 +286,209 @@ class GitIdentityTests(unittest.TestCase):
     def test_configure_git_needs_a_workspace(self):
         with self.assertRaisesRegex(GatewayError, "workspace"):
             configure_git(Mock(config={"repository": REPOSITORY}))
+
+
+@patch.dict(os.environ, CLEAN, clear=True)
+class PushTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.checkout = Path(directory.name).resolve() / "checkout"
+        os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+        os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+        run_git(self.checkout.parent, "init", "-q", "-b", "main", str(self.checkout))
+        run_git(self.checkout, "config", "user.name", "Example")
+        run_git(self.checkout, "config", "user.email", "example@example.com")
+        run_git(self.checkout, "remote", "add", "origin", f"https://github.com/{REPOSITORY}.git")
+        self.commit("README.md", "start")
+        run_git(self.checkout, "update-ref", "refs/remotes/origin/main", "HEAD")
+        run_git(self.checkout, "switch", "-q", "-c", "feature/one")
+        self.head = self.commit("feature.py", "x = 1")
+        self.config = {"repository": REPOSITORY, "app_slug": "example-reader", "allow_push": True,
+                       "workspace": self.checkout, "default_branch": "main"}
+
+    def commit(self, name, text):
+        path = self.checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        run_git(self.checkout, "add", name)
+        run_git(self.checkout, "commit", "-q", "-m", f"Added {name}")
+        return run_git(self.checkout, "rev-parse", "HEAD")
+
+    def gateway(self, responses=()):
+        gateway = GitHub(self.config)
+        self.addCleanup(gateway.http.close)
+        gateway.request = Mock(side_effect=list(responses))
+        gateway.installation_token = Mock()
+        gateway.installation_token.return_value.__enter__ = Mock(return_value="mock-token")
+        gateway.installation_token.return_value.__exit__ = Mock(return_value=False)
+        return gateway
+
+    def repo_info(self):
+        return {"full_name": REPOSITORY, "default_branch": "main"}
+
+    def ref(self, sha):
+        return {"ref": "refs/heads/feature/one", "object": {"sha": sha}}
+
+    def pr(self, **changes):
+        repo = {"full_name": REPOSITORY}
+        pr = {"number": 7, "draft": True, "state": "open", "user": {"login": "example-reader[bot]"},
+              "head": {"ref": "feature/one", "sha": self.head, "repo": repo},
+              "base": {"ref": "main", "repo": repo}}
+        pr.update(changes)
+        return pr
+
+    # Checks before anything is sent ----------------------------------------
+    def test_plan_names_the_branch_and_exact_commit(self):
+        plan = plan_push(self.checkout, REPOSITORY, "main")
+        self.assertEqual((plan.branch, plan.head, plan.ref), ("feature/one", self.head, "refs/heads/feature/one"))
+        self.assertFalse(touches_workflows(plan))
+
+    def test_default_branch_and_detached_head_are_refused(self):
+        run_git(self.checkout, "switch", "-q", "main")
+        with self.assertRaisesRegex(PushError, "default branch"):
+            plan_push(self.checkout, REPOSITORY, "main")
+        run_git(self.checkout, "switch", "-q", "--detach", self.head)
+        with self.assertRaisesRegex(PushError, "detached"):
+            plan_push(self.checkout, REPOSITORY, "main")
+
+    def test_wrong_origin_and_missing_base_are_refused(self):
+        with self.assertRaisesRegex(PushError, "origin"):
+            plan_push(self.checkout, "example-org/elsewhere", "main")
+        run_git(self.checkout, "update-ref", "-d", "refs/remotes/origin/main")
+        with self.assertRaisesRegex(PushError, "Fetch origin/main"):
+            plan_push(self.checkout, REPOSITORY, "main")
+
+    def test_private_files_in_the_tree_or_new_history_are_refused(self):
+        self.commit("handoffs/claude/HANDOFF-x-1-Claude.md", "notes")
+        with self.assertRaisesRegex(PushError, "handoffs/claude"):
+            plan_push(self.checkout, REPOSITORY, "main")
+        run_git(self.checkout, "rm", "-q", "-r", "handoffs")
+        run_git(self.checkout, "commit", "-q", "-m", "Removed notes")
+        with self.assertRaisesRegex(PushError, "new commits"):
+            plan_push(self.checkout, REPOSITORY, "main")
+
+    def test_private_path_rules(self):
+        for path in ("AGENTS.md", "docs/CLAUDE.md", ".claude/settings.json", "keys/app.pem",
+                     "settings.local.toml", "handoff-notes.md", ".env"):
+            self.assertTrue(private_path(path), path)
+        for path in ("README.md", "agents_guide.py", "settings.example.toml", "src/handoff.py"):
+            self.assertFalse(private_path(path), path)
+
+    def test_workflow_changes_are_detected(self):
+        self.commit(".github/workflows/ci.yml", "on: push")
+        self.assertTrue(touches_workflows(plan_push(self.checkout, REPOSITORY, "main")))
+
+    # The push command ------------------------------------------------------
+    def test_writes_are_off_unless_the_profile_allows_them(self):
+        self.config["allow_push"] = False
+        gateway = self.gateway()
+        for action in (lambda: push_branch(gateway, True), lambda: draft_pull_request(gateway, "T", "", True)):
+            with self.assertRaisesRegex(GatewayError, "allow_push"):
+                action()
+        gateway.installation_token.assert_not_called()
+
+    def test_preview_and_refused_approval_ask_for_no_token(self):
+        gateway = self.gateway()
+        with patch("builtins.print"):
+            push_branch(gateway)
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="PUSH yes"):
+                push_branch(gateway, execute=True)
+        gateway.installation_token.assert_not_called()
+        with patch("sys.stdin.isatty", return_value=False), patch("builtins.print"):
+            with self.assertRaisesRegex(GatewayError, "interactive terminal"):
+                push_branch(gateway, execute=True)
+
+    @patch("workforce_gateway.send_commit")
+    def test_failing_pre_push_hook_stops_before_any_token(self, send):
+        hook = self.checkout / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\necho blocked >&2\nexit 1\n", encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+        gateway = self.gateway()
+        phrase = f"PUSH {REPOSITORY} feature/one {self.head[:12]}"
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=phrase), \
+                patch("builtins.print"):
+            with self.assertRaisesRegex(PushError, "pre-push hook"):
+                push_branch(gateway, execute=True)
+        gateway.installation_token.assert_not_called()
+        send.assert_not_called()
+
+    @patch("workforce_gateway.send_commit")
+    def test_approved_push_sends_the_commit_and_checks_github(self, send):
+        gateway = self.gateway([self.repo_info(), self.ref(self.head)])
+        phrase = f"PUSH {REPOSITORY} feature/one {self.head[:12]}"
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=phrase), \
+                patch("builtins.print"):
+            push_branch(gateway, execute=True)
+        gateway.installation_token.assert_called_once_with(PUSH_SCOPES)
+        self.assertEqual(send.call_args.args[0].head, self.head)
+        self.assertEqual(gateway.request.call_args.args[1], f"/repos/{REPOSITORY}/git/ref/heads/feature/one")
+
+    @patch("workforce_gateway.send_commit")
+    def test_workflow_push_asks_for_workflows_write(self, _send):
+        head = self.commit(".github/workflows/ci.yml", "on: push")
+        gateway = self.gateway([self.repo_info(), self.ref(head)])
+        phrase = f"PUSH {REPOSITORY} feature/one {head[:12]}"
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=phrase), \
+                patch("builtins.print"):
+            push_branch(gateway, execute=True)
+        gateway.installation_token.assert_called_once_with({**PUSH_SCOPES, "workflows": "write"})
+
+    @patch("workforce_gateway.send_commit")
+    def test_push_not_visible_on_github_is_reported(self, _send):
+        gateway = self.gateway([self.repo_info(), self.ref("b" * 40)])
+        phrase = f"PUSH {REPOSITORY} feature/one {self.head[:12]}"
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=phrase), \
+                patch("builtins.print"):
+            with self.assertRaisesRegex(GatewayError, "doesn't show"):
+                push_branch(gateway, execute=True)
+
+    # The draft-pr command --------------------------------------------------
+    def draft(self, gateway, title="Added a feature"):
+        phrase = f"DRAFT {REPOSITORY} feature/one"
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=phrase), \
+                patch("builtins.print") as printed:
+            draft_pull_request(gateway, title, "Body", execute=True)
+        return " ".join(str(c.args[0]) for c in printed.call_args_list)
+
+    def test_draft_pr_is_created_as_a_draft_and_checked(self):
+        gateway = self.gateway([self.repo_info(), self.ref(self.head), [], self.pr()])
+        output = self.draft(gateway)
+        gateway.installation_token.assert_called_once_with(DRAFT_SCOPES)
+        sent = gateway.request.call_args.kwargs["json"]
+        self.assertEqual((sent["draft"], sent["head"], sent["base"]), (True, "feature/one", "main"))
+        self.assertIn("Created draft PR: https://github.com/example-org/example-repository/pull/7", output)
+
+    def test_existing_draft_is_reported_not_duplicated(self):
+        gateway = self.gateway([self.repo_info(), self.ref(self.head), [self.pr()]])
+        self.assertIn("Already open", self.draft(gateway))
+        self.assertNotIn("POST", [c.args[0] for c in gateway.request.call_args_list])
+
+    def test_draft_needs_the_pushed_commit_and_a_matching_pr(self):
+        with self.assertRaisesRegex(GatewayError, "Push it first"):
+            self.draft(self.gateway([self.repo_info(), self.ref("b" * 40)]))
+        with self.assertRaisesRegex(GatewayError, "doesn't match"):
+            self.draft(self.gateway([self.repo_info(), self.ref(self.head), [self.pr(draft=False)]]))
+
+    def test_draft_title_must_be_one_line(self):
+        with self.assertRaisesRegex(GatewayError, "single-line"):
+            draft_pull_request(self.gateway(), "Two\nlines")
+
+    def test_write_commands_are_not_mcp_tools(self):
+        listed = rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.gateway())
+        self.assertEqual([t["name"] for t in listed["result"]["tools"]],
+                         ["pull_request_status", "default_branch_status"])
+
+    def test_allow_push_must_be_a_boolean(self):
+        settings = b"""
+[github]
+repository = "example-org/first"
+app_slug = "example-reader"
+app_id = 123
+installation_id = 456
+private_key = "first.pem"
+allow_push = "yes"
+"""
+        with patch.object(Path, "open", mock_open(read_data=settings)):
+            with self.assertRaisesRegex(GatewayError, "allow_push"):
+                read_config(Path("settings.local.toml"))
