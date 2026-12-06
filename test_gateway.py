@@ -1,0 +1,65 @@
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+from workforce_gateway import GatewayError, GitHub, SCOPES, rpc
+
+
+class ReadGatewayTests(unittest.TestCase):
+    def setUp(self):
+        self.github = GitHub({
+            "repository": "example-org/example-repository",
+            "app_slug": "example-reader",
+            "app_id": 123,
+            "installation_id": 456,
+            "private_key": Path("unused.pem"),
+        })
+        self.addCleanup(self.github.http.close)
+
+    @patch("workforce_gateway.jwt.encode", return_value="mock-app-jwt")
+    @patch.object(Path, "read_bytes", return_value=b"mock-key")
+    def test_status_uses_read_scope_and_revokes_session_token(self, read_key, sign):
+        sha = "a" * 40
+        self.github.request = Mock(side_effect=[
+            {"id": 123, "slug": "example-reader"},
+            {"account": {"login": "example-org"}},
+            {"token": "mock-installation-token"},
+            {"number": 28, "base": {"repo": {"full_name": "example-org/example-repository"}},
+             "head": {"sha": sha}, "state": "open", "draft": True, "merged": False,
+             "title": "Example pull request", "html_url": "https://example.com/example-pr"},
+            {"total_count": 1, "check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]},
+            {"total_count": 0, "state": "pending"},
+            {},
+        ])
+        outcome = self.github.pull_request(28)
+        calls = self.github.request.call_args_list
+        self.assertEqual(calls[2].kwargs["json"], {"repositories": ["example-repository"], "permissions": SCOPES})
+        self.assertTrue(all(value == "read" for value in SCOPES.values()))
+        self.assertEqual(calls[-1].args, ("DELETE", "/installation/token", "mock-installation-token"))
+        self.assertEqual(outcome["github_actor"], "example-reader[bot]")
+        self.assertEqual(outcome["head_sha"], sha)
+        self.assertIsNone(outcome["commit_status"])
+        sign.assert_called_once()
+        read_key.assert_called_once()
+
+    @patch("workforce_gateway.jwt.encode", return_value="mock-app-jwt")
+    @patch.object(Path, "read_bytes", return_value=b"mock-key")
+    def test_failed_pr_read_revokes_token(self, _read_key, _sign):
+        self.github.request = Mock(side_effect=[
+            {"id": 123, "slug": "example-reader"},
+            {"account": {"login": "example-org"}},
+            {"token": "mock-installation-token"},
+            GatewayError("GitHub returned HTTP 404"),
+            {},
+        ])
+        with self.assertRaises(GatewayError):
+            self.github.pull_request(123)
+        self.assertEqual(self.github.request.call_args.args,
+                         ("DELETE", "/installation/token", "mock-installation-token"))
+
+    def test_tool_input_cannot_select_a_repository(self):
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "pull_request_status", "arguments": {"number": 28, "repository": "elsewhere"}}}
+        with patch.object(self.github, "pull_request") as read:
+            self.assertEqual(rpc(msg, self.github)["error"]["code"], -32602)
+            read.assert_not_called()
