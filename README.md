@@ -36,6 +36,18 @@ workforce-gateway --config settings.local.toml --profile example fetch
 
 Rerun with `--execute` and confirm the download in the terminal. Fetch requires the App to have read access to Contents. The gateway fetches only the configured default branch and updates its cached origin ref only if it can fast-forward. It reports whether the local commit is ahead of or behind and leaves working files and local branches as they are.
 
-All credentials remain in the operator's local environment. This gateway exposes a read tool. An operator who gives an agent unrestricted access to the same local account needs separate operating-system isolation for the private key.
+## Commit as the App's bot account
+
+Set the profile's `workspace`, then preview the Git identity the checkout would get.
+
+```text
+workforce-gateway --config settings.local.toml --profile example configure-git
+```
+
+The gateway reads the App's bot account from GitHub with a metadata-only token and shows the name (`<app_slug>[bot]`) and the noreply email for that account. Rerun with `--execute` to save them as the checkout's `user.name` and `user.email`. Using the App login as the name lets GitHub link the commits to the bot account, and a squash merge of the bot's pull request doesn't add a co-author line.
+
+It changes only local Git settings and never writes to GitHub. In a repository with more than one worktree it saves per-worktree settings, so other checkouts keep their own identity. Turn those on first with `git config extensions.worktreeConfig true`. It won't overwrite a different name or email that is already set. After saving, it checks the author and committer a commit would actually get, and reports an environment override such as `GIT_AUTHOR_NAME`. This command is not exposed to MCP clients.
+
+All credentials remain in the operator's local environment. The MCP server exposes read tools only. An operator who gives an agent unrestricted access to the same local account needs separate operating-system isolation for the private key.
 
 Licensed under the [MIT License](LICENSE).

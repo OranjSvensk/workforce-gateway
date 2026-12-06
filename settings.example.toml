@@ -5,6 +5,6 @@ app_id = 0
 installation_id = 0
 # Keep the real PEM outside the source checkout.
 private_key = "../private/example-app.pem"
-# These are required for fetch. PR and CI reads only need the App settings.
+# These are required for fetch; configure-git needs workspace. PR and CI reads only need the App settings.
 workspace = "../example-repository"
 default_branch = "main"

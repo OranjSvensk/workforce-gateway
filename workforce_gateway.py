@@ -9,16 +9,19 @@ import re
 import sys
 import time
 import tomllib
+from urllib.parse import quote
 
 import jwt
 import requests
 
 from git_fetch import FetchError, plan_fetch, stage_fetch, update_cached_branch
+from git_identity import Identity, IdentityError, apply_identity, plan_identity
 
 API = "https://api.github.com"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
 CI_SCOPES = {name: "read" for name in ("metadata", "checks", "statuses")}
+METADATA_SCOPE = {"metadata": "read"}
 BRANCH = r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 TOOL = {
@@ -116,6 +119,16 @@ class GitHub:
             yield token
         finally:
             self.request("DELETE", "/installation/token", token)
+
+    def bot_identity(self):
+        """The App's bot account as a Git identity, read with a metadata-only token."""
+        login = f"{self.config['app_slug']}[bot]"
+        with self.read_token(METADATA_SCOPE) as token:
+            user = self.request("GET", f"/users/{quote(login, safe='')}", token)
+        user_id = user.get("id")
+        if user.get("login") != login or user.get("type") != "Bot" or type(user_id) is not int or user_id < 1:
+            raise GatewayError("GitHub did not return the App's bot account.")
+        return Identity.for_bot(login, user_id)
 
     def pull_request(self, number):
         if type(number) is not int or not 1 <= number <= 2147483647:
@@ -268,6 +281,29 @@ def refresh_default(gateway, execute=False):
     print(f"Cached {plan.tracking} at {head[:12]}. Local HEAD: ahead {ahead}, behind {behind}.")
 
 
+def configure_git(gateway, execute=False):
+    config = gateway.config
+    workspace = config.get("workspace")
+    if workspace is None:
+        raise GatewayError("Set workspace in this profile to use configure-git.")
+    identity = gateway.bot_identity()
+    plan = plan_identity(workspace, config["repository"], identity)
+    print(f"Repository: {config['repository']}")
+    print(f"Checkout: {plan.workspace}")
+    print(f"Identity: {identity.name} <{identity.email}>")
+    print(f"Setting scope: {plan.scope.removeprefix('--')}")
+    if not plan.changes:
+        apply_identity(plan)  # nothing to write; still checks for overrides
+        print("Already set. Verified Git author and committer.")
+        return
+    print("Would set: " + ", ".join(plan.changes))
+    if not execute:
+        print("Local preview only. Use --execute to save these Git settings in the checkout.")
+        return
+    apply_identity(plan)
+    print(f"Verified Git author and committer: {identity.name} <{identity.email}>")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -279,6 +315,9 @@ def main():
     commands.add_parser("serve", help="Serve the read tools over stdio")
     fetch = commands.add_parser("fetch", help="Preview or approve a default-branch fetch")
     fetch.add_argument("--execute", action="store_true", help="Ask for interactive download approval")
+    identity = commands.add_parser(
+        "configure-git", help="Preview or set the checkout's Git author to the App's bot account")
+    identity.add_argument("--execute", action="store_true", help="Save the Git settings in the checkout")
     args = parser.parse_args()
     try:
         gateway = GitHub(read_config(args.config, args.profile))
@@ -288,6 +327,8 @@ def main():
             print(json.dumps(gateway.default_branch_status(), indent=2))
         elif args.command == "fetch":
             refresh_default(gateway, args.execute)
+        elif args.command == "configure-git":
+            configure_git(gateway, args.execute)
         else:
             for line in sys.stdin.buffer:
                 try:
@@ -299,7 +340,7 @@ def main():
                     response = rpc(message, gateway)
                 if response is not None:
                     print(json.dumps(response, ensure_ascii=True), flush=True)
-    except (GatewayError, FetchError) as error:
+    except (GatewayError, FetchError, IdentityError) as error:
         print(str(error), file=sys.stderr)
         return 1
     except Exception:
