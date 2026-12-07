@@ -64,13 +64,33 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_SHA: ${{ github.sha }}
+          EXPECTED_CO_AUTHOR: ${{ vars.EXPECTED_CO_AUTHOR }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess, sys
 
-          REQUIRED_OWNER = "Ryan V. <329866350+OranjSvensk@users.noreply.github.com>"
+          EXPECTED = os.environ.get("EXPECTED_CO_AUTHOR", "").strip()
           CO_AUTHOR = re.compile(r"(?im)^co-authored-by:\s*(.+?)\s*$")
+          TRAILER = re.compile(r"^[^<>]+<([^<>\s@]+@[^<>\s@]+)>$")
           FORBIDDEN_CREDIT = re.compile(r"(?im)^(claude-session:|generated\s+with\b)")
+          TOOL_EMAILS = (
+              "noreply@anthropic.com",
+              "noreply@openai.com",
+              "noreply@google.com",
+          )
+
+          def is_bot_identity(name, email):
+              return name.endswith("[bot]") or "[bot]@users.noreply.github.com" in email.lower()
+
+          def is_tool_or_bot_trailer(value):
+              low = value.lower()
+              if "[bot]" in low:
+                  return True
+              match = TRAILER.match(value)
+              if not match:
+                  return True
+              email = match.group(1).lower()
+              return email in TOOL_EMAILS or email.endswith("@anthropic.com") or email.endswith("@openai.com")
 
           event = os.environ.get("EVENT_NAME", "")
           if event == "pull_request":
@@ -92,24 +112,32 @@ jobs:
                   ["git", "show", "-s", "--format=%an%x00%ae%x00%B", sha], text=True
               )
               name, email, body = meta.split("\x00", 2)
-              is_bot = name.endswith("[bot]") or "[bot]@users.noreply.github.com" in email.lower()
               co_authors = [m.group(1).strip() for m in CO_AUTHOR.finditer(body)]
               if FORBIDDEN_CREDIT.search(body):
                   errors.append(f"{sha[:12]}: remove tool/AI credit lines from the commit message.")
-              if is_bot:
+              if is_bot_identity(name, email):
                   # GitHub squash merges append the bot's own author line as a Co-authored-by trailer.
-                  allowed = {REQUIRED_OWNER, f"{name} <{email}>"}
-                  co_set = set(co_authors)
-                  if REQUIRED_OWNER not in co_set or not co_set.issubset(allowed):
-                      errors.append(
-                          f"{sha[:12]} ({name}): bot commits must include "
-                          f"'Co-Authored-By: {REQUIRED_OWNER}' and no other co-authors "
-                          f"(found: {co_authors or 'none'})."
-                      )
+                  self_author = f"{name} <{email}>"
+                  others = [c for c in co_authors if c != self_author]
+                  if EXPECTED:
+                      if not others or set(others) != {EXPECTED}:
+                          errors.append(
+                              f"{sha[:12]} ({name}): bot commits must include "
+                              f"'Co-Authored-By: {EXPECTED}' and no other co-authors "
+                              f"(found: {others or 'none'})."
+                          )
+                  else:
+                      invalid = [c for c in others if is_tool_or_bot_trailer(c)]
+                      if not others or invalid:
+                          errors.append(
+                              f"{sha[:12]} ({name}): bot commits must include a human "
+                              f"'Co-Authored-By: Name <email>' trailer and no bot/tool co-authors "
+                              f"(found: {others or 'none'})."
+                          )
               else:
                   if co_authors:
                       errors.append(
-                          f"{sha[:12]} ({name}): owner commits must not include Co-Authored-By lines "
+                          f"{sha[:12]} ({name}): non-bot commits must not include Co-Authored-By lines "
                           f"(found: {co_authors})."
                       )
 
