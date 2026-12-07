@@ -19,7 +19,7 @@ from git_identity import Identity, IdentityError, apply_identity, plan_identity
 from git_push import PushError, plan_push, run_pre_push, send_commit, touches_workflows
 
 API = "https://api.github.com"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
 CI_SCOPES = {name: "read" for name in ("metadata", "checks", "statuses")}
 METADATA_SCOPE = {"metadata": "read"}
@@ -435,7 +435,7 @@ def draft_pull_request(gateway, title, body="", execute=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, help="Path to settings.local.toml")
     parser.add_argument("--profile", help="Select a named repository profile")
     commands = parser.add_subparsers(dest="command", required=True)
     pr = commands.add_parser("pr", help="Read a pull request and its head commit CI")
@@ -453,8 +453,37 @@ def main():
     draft.add_argument("--title", required=True)
     draft.add_argument("--body-file", type=Path, help="Read the description from a UTF-8 file")
     draft.add_argument("--execute", action="store_true", help="Ask for interactive draft PR approval")
+    wb = commands.add_parser("workbench", help="Start the local-only Workbench web UI")
+    wb.add_argument("--workbench-config", type=Path, default=Path("workbench.local.toml"),
+                    help="Path to workbench.local.toml (falls back to demo mode if absent)")
+    wb.add_argument("--port", type=int, default=8765, help="Localhost port (default 8765)")
+    wb.add_argument("--state", type=Path, help="Folder for local conversations and UI state")
+    wb.add_argument("--backup", help="Folder for daily state backups, or 'off'")
+    wb.add_argument("--demo", action="store_true", help="Launch immediately in offline demo mode")
+    wb.add_argument("--adapter", action="append", default=[],
+                    help="Override one desk adapter as desk=kind (repeatable)")
     args = parser.parse_args()
     try:
+        if args.command == "workbench":
+            from workbench_core.server import WorkbenchConfigError, default_backup_dir, run_workbench
+            overrides = dict(pair.split("=", 1) for pair in args.adapter if "=" in pair)
+            backup = args.backup if args.backup is not None else default_backup_dir()
+            try:
+                run_workbench(
+                    workbench_config=args.workbench_config,
+                    gateway_config=args.config,
+                    gateway_profile=args.profile,
+                    port=args.port,
+                    state_dir=args.state,
+                    backup_dir=backup,
+                    demo=args.demo,
+                    adapter_overrides=overrides,
+                )
+            except WorkbenchConfigError as error:
+                raise GatewayError(str(error)) from error
+            return 0
+        if not args.config:
+            raise GatewayError("--config is required for this command.")
         gateway = GitHub(read_config(args.config, args.profile))
         if args.command == "pr":
             print(json.dumps(gateway.pull_request(args.number), indent=2))

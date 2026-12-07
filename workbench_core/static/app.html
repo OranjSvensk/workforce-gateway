@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workforce Workbench</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="bar">
+  <div class="title"><span id="brand" class="brand">Workforce</span>
+    <label class="project-pick"><span class="sr-only">Project</span>
+      <select id="project-select" aria-label="Project"></select></label>
+    <button id="manage-projects" type="button" class="ghost small" title="Show or hide projects in the picker">⋯</button>
+    <span id="project" class="muted">Workbench</span></div>
+  <div class="bar-actions">
+    <button id="theme-toggle" type="button" class="ghost" title="Switch Light, Dark, or System theme">Theme: auto</button>
+    <button id="motion" class="ghost" aria-pressed="false" title="Reduce motion">Motion: on</button>
+    <button id="switch" class="ghost">Full app</button>
+    <button id="quit-server" type="button" class="ghost" title="Stop the local Workbench server">Quit</button>
+  </div>
+</header>
+
+<div id="demo-banner" class="demo-banner" hidden>
+  <span><strong>Demo mode:</strong> no <code>workbench.local.toml</code> found yet. Copy <code>workbench.example.toml</code> to connect your own workspaces, CLI adapters, and GitHub CI profile.</span>
+  <button id="copy-starter" type="button" class="ghost small">Copy starter config</button>
+</div>
+
+<main id="app">
+  <section id="office" class="office" aria-label="Studio office">
+    <div class="wall">
+      <span class="prism" aria-hidden="true"></span>
+      <span class="room-name">Studio</span>
+      <span class="wall-decor" aria-hidden="true">
+        <svg viewBox="0 0 36 28" width="32" height="24">
+          <path d="M18 16 C18 9 11 7 9 10 C13 11 15 14 16 17 Z" fill="#5aa878" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M18 16 C18 8 25 6 27 9 C23 11 21 14 20 17 Z" fill="#438d62" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M18 15 C18 6 18 4 18 4 C20 8 20 12 18 16 Z" fill="#6bc28c" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M12 16 L24 16 L22 25 L14 25 Z" fill="#c98862" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+      </span>
+      <div class="wall-actions">
+        <button id="back-desks" type="button" class="ghost small" disabled title="Send everyone back to their desks (Esc)">Back to desks</button>
+        <button id="refresh-desks" type="button" class="ghost small" title="Re-read Git branches now">Refresh desks</button>
+        <button id="open-meeting" type="button" class="ghost small" title="Open the shared Meeting Room">Meeting room</button>
+      </div>
+    </div>
+    <div id="desks" class="desks"></div>
+    <div class="floor-bottom">
+      <div class="owner-area">
+        <div class="desk owner-desk" aria-label="Your desk">
+          <div class="guest-spot">
+            <div class="chair guest-chair" aria-hidden="true"></div>
+            <div class="visitor" id="visitor" hidden></div>
+          </div>
+          <div class="desktop-surface"><span id="owner-plate" class="plate">You</span></div>
+        </div>
+      </div>
+      <div class="meeting-area">
+        <button id="meeting-table-btn" type="button" class="meeting-room-card" aria-label="Open Meeting Room">
+          <div id="meeting-seats" class="meeting-seats"></div>
+          <div class="meeting-table"><span class="plate">Meeting room</span></div>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <aside id="side" class="side">
+    <section id="chat" class="panel chat" aria-label="Conversation">
+      <header class="panel-head">
+        <div>
+          <div id="chat-who" class="who">Pick a desk to talk</div>
+          <div id="chat-status" class="status-line"></div>
+        </div>
+        <div class="chat-actions">
+          <button id="new-thread" type="button" class="ghost small" disabled
+            title="Start a fresh provider thread while keeping the log above">New thread</button>
+        </div>
+      </header>
+      <div id="meeting-bar" class="meeting-bar" hidden>
+        <span class="muted">Seated:</span>
+        <div id="meeting-picks" class="meeting-picks"></div>
+      </div>
+      <ol id="messages" class="messages" aria-live="polite"></ol>
+      <form id="composer" class="composer">
+        <textarea id="input" rows="2" placeholder="Message" disabled></textarea>
+        <button id="send" type="submit" disabled>Send</button>
+      </form>
+      <p class="fine">Read-only planning chat. Nothing here edits repository files or pushes to GitHub.</p>
+    </section>
+
+    <section id="ci" class="panel ci" aria-label="CI status">
+      <header class="panel-head"><div class="who">CI</div></header>
+      <div class="ci-grid">
+        <div class="ci-card" id="ci-pr">
+          <div class="ci-label">PR head</div>
+          <form id="pr-form" class="pr-form">
+            <label>PR <input id="pr-number" inputmode="numeric" size="4" aria-label="PR number"></label>
+            <button type="submit" class="ghost">Read</button>
+          </form>
+          <div class="ci-body"></div>
+        </div>
+        <div class="ci-card" id="ci-master">
+          <div class="ci-label" id="master-label">default branch</div>
+          <form id="master-form" class="pr-form"><button type="submit" class="ghost">Read CI</button></form>
+          <div class="ci-body"></div>
+        </div>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<div id="card" class="card" role="dialog" aria-modal="false" hidden></div>
+
+<dialog id="projects-dialog" class="modal small-dialog" aria-labelledby="projects-title">
+  <form method="dialog" id="projects-form">
+    <h2 id="projects-title">Visible projects</h2>
+    <p class="muted">Hide projects you aren't using right now. Nothing is removed from your config file.</p>
+    <div id="projects-list" class="projects-list"></div>
+    <p id="projects-error" class="ci-result failure" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" id="projects-cancel" class="ghost">Close</button>
+      <button type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="quit-dialog" class="modal small-dialog" aria-labelledby="quit-title">
+  <form method="dialog" id="quit-form">
+    <h2 id="quit-title">Stop Workbench server?</h2>
+    <p class="muted">All conversations and preferences are already saved locally.</p>
+    <div class="row">
+      <button type="button" id="quit-cancel" class="ghost">Cancel</button>
+      <button type="submit" id="quit-confirm">Stop server</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

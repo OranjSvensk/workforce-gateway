@@ -107,10 +107,26 @@ Rerun either command with `--execute`. It asks you to type `PUSH <repository> <b
 
 Both revoke their token when they finish or fail.
 
+## Local Workbench
+
+Run a local-only browser office UI for read-only planning chats, multi-desk Meeting Room discussions, setup health pills, and CI status cards. Try it right away in offline demo mode with no configuration file:
+
+```text
+workforce-gateway workbench --demo
+```
+
+Then open `http://127.0.0.1:8765/` in your browser. To connect your own workspaces, read-only CLI adapters (`codex`, `claude`, `agy`, `demo`, or `stand-in`), and optional GitHub CI profiles, copy `workbench.example.toml` to an untracked `workbench.local.toml` and run:
+
+```text
+workforce-gateway workbench --workbench-config workbench.local.toml
+```
+
+The Workbench server binds only to `127.0.0.1`, guards every write endpoint with local `Host`, `Origin`, and `X-Workbench` header checks, stores conversations locally in `.workbench-state/` (git-ignored), and reads GitHub CI through `workforce_gateway`'s own read-only methods.
+
 ## Security model
 
 - All credentials remain in the operator's local environment. Every command uses a short-lived installation token scoped to one repository and the fewest permissions it needs, and revokes it when done.
-- The MCP server exposes read tools only. `fetch`, `configure-git`, `push` and `draft-pr` are command-line only, and every write needs approval typed in an interactive terminal.
+- The MCP server exposes read tools only. `fetch`, `configure-git`, `push`, `draft-pr` and `workbench` are command-line only, and every write needs approval typed in an interactive terminal.
 - An operator who gives an agent unrestricted access to the same local account needs separate operating-system isolation for the private key.
 
 ## Development

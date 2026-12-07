@@ -1,0 +1,42 @@
+# Copy to an untracked workbench.local.toml and edit paths for your machine.
+# Run with:
+#   workforce-gateway workbench --workbench-config workbench.local.toml
+# Or try the UI immediately with no config file:
+#   workforce-gateway workbench --demo
+
+[workbench]
+title = "Workforce Workbench"
+owner_label = "You"
+# Optional folder for conversation logs and UI preferences (kept outside Git).
+# state_dir = ".workbench-state"
+
+[projects.example]
+repository = "example-org/example-repo"
+default_branch = "main"
+# Optional: connect CI cards to a workforce-gateway profile in settings.local.toml.
+# gateway_config = "settings.local.toml"
+# gateway_profile = "example"
+
+[projects.example.desks.builder]
+name = "Builder"
+label = "Codex"
+adapter = "demo"        # codex | claude | agy | demo | stand-in
+role = "Feature implementation and tests"
+workspace = "."
+color = "#2e8b57"
+
+[projects.example.desks.reviewer]
+name = "Reviewer"
+label = "Claude Code"
+adapter = "demo"
+role = "Architecture review and planning"
+workspace = "."
+color = "#b8734b"
+
+[projects.example.desks.designer]
+name = "Designer"
+label = "Antigravity"
+adapter = "demo"
+role = "Design docs and edge-case checks"
+workspace = "."
+color = "#4f74c2"
