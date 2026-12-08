@@ -1,12 +1,19 @@
+import http.client
+import json
 import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
+import time
 import unittest
+from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, mock_open, patch
 
 from git_identity import Identity, IdentityError, apply_identity, plan_identity
 from git_push import PushError, plan_push, private_path, touches_workflows
+from workbench_core import adapters as wb_adapters, server as wb_server
+from workbench_core.store import Store as WorkbenchStore
 from workforce_gateway import (CI_SCOPES, DRAFT_SCOPES, METADATA_SCOPE, PUSH_SCOPES, GatewayError, GitHub,
                                SCOPES, configure_git, draft_pull_request, push_branch, read_config, rpc)
 
@@ -492,3 +499,249 @@ allow_push = "yes"
         with patch.object(Path, "open", mock_open(read_data=settings)):
             with self.assertRaisesRegex(GatewayError, "allow_push"):
                 read_config(Path("settings.local.toml"))
+
+
+class WorkbenchCoreTests(unittest.TestCase):
+    def setUp(self):
+        self._old_delay = os.environ.get("WORKBENCH_DEMO_DELAY")
+        os.environ["WORKBENCH_DEMO_DELAY"] = "0"
+        self.tmp = TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.cfg_path = self.root / "workbench.toml"
+        self.cfg_path.write_text(
+            '[workbench]\n'
+            'title = "Example Bench"\n'
+            'owner_label = "Tester"\n\n'
+            '[projects.alpha]\n'
+            'repository = "example-org/alpha"\n'
+            'default_branch = "main"\n'
+            'gateway_config = "settings.local.toml"\n'
+            'gateway_profile = "alpha"\n\n'
+            '[projects.alpha.desks.builder]\n'
+            'name = "Builder"\n'
+            'label = "Demo"\n'
+            'adapter = "demo"\n'
+            'role = "Builds things"\n'
+            'workspace = "repo"\n'
+            'color = "#2e8b57"\n\n'
+            '[projects.alpha.desks.reviewer]\n'
+            'name = "Reviewer"\n'
+            'label = "Demo"\n'
+            'adapter = "demo"\n'
+            'role = "Reviews plans"\n'
+            'workspace = "repo"\n'
+            'color = "#b8734b"\n\n'
+            '[projects.alpha.desks.standin]\n'
+            'name = "Standin"\n'
+            'adapter = "stand-in"\n'
+            'workspace = "repo"\n',
+            encoding="utf-8",
+        )
+        (self.root / "settings.local.toml").write_text("# placeholder\n", encoding="utf-8")
+        self.config = wb_server.load_workbench_config(self.cfg_path)
+        self.bench = wb_server.Workbench(self.config, self.state)
+
+    def tearDown(self):
+        if self._old_delay is None:
+            os.environ.pop("WORKBENCH_DEMO_DELAY", None)
+        else:
+            os.environ["WORKBENCH_DEMO_DELAY"] = self._old_delay
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _wait_for(condition, seconds=5):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if condition():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_store_persists_skips_torn_lines_and_backs_up_once_per_day(self):
+        store = WorkbenchStore(self.state)
+        store.append("alpha", "builder", "user", "hello")
+        with (self.state / "conversations" / "alpha--builder.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write('{"id": 2, "broken')
+        reloaded = WorkbenchStore(self.state)
+        self.assertEqual([m["text"] for m in reloaded.messages("alpha", "builder")], ["hello"])
+        first = reloaded.backup(self.root / "backups")
+        self.assertTrue((first / "conversations" / "alpha--builder.jsonl").is_file())
+        self.assertIsNone(reloaded.backup(self.root / "backups"))
+
+    def test_cli_adapters_enforce_read_only_flags(self):
+        identity = {"name": "Builder", "label": "CLI"}
+        store = WorkbenchStore(self.state)
+        with patch.object(wb_adapters.shutil, "which", return_value="tool"), \
+             patch.object(wb_adapters.CLIAdapter, "probe", lambda _self: None):
+            codex = wb_adapters.CodexAdapter("alpha", "builder", identity, self.repo, store)
+            claude = wb_adapters.ClaudeAdapter("alpha", "builder", identity, self.repo, store)
+            agy = wb_adapters.AgyAdapter("alpha", "builder", identity, self.repo, store)
+
+        codex_done = subprocess.CompletedProcess(
+            [], 0,
+            stdout='{"type":"thread.started","thread_id":"t1"}\n'
+                   '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n',
+            stderr="",
+        )
+        with patch.object(wb_adapters.subprocess, "run", return_value=codex_done) as run:
+            self.assertEqual(codex.run_turn("t0", "hi"), ("ok", "t1", None))
+        self.assertIn('sandbox_mode="read-only"', run.call_args.args[0])
+
+        claude_done = subprocess.CompletedProcess(
+            [], 0, stdout='{"session_id":"s1","subtype":"success","result":"ok"}', stderr=""
+        )
+        with patch.object(wb_adapters.subprocess, "run", return_value=claude_done) as run:
+            self.assertEqual(claude.run_turn(None, "hi"), ("ok", "s1", None))
+        cmd = run.call_args.args[0]
+        self.assertIn("--restricted", cmd)
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob")
+
+        agy_done = subprocess.CompletedProcess(
+            [], 0, stdout='{"conversation_id":"c1","status":"SUCCESS","response":"ok\\n"}\n', stderr=""
+        )
+        with patch.object(wb_adapters.subprocess, "run", return_value=agy_done) as run:
+            self.assertEqual(agy.run_turn("c0", "hi"), ("ok", "c1", None))
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", cmd)
+
+    def test_meeting_room_and_gateway_ci_integration(self):
+        fake_gw = Mock()
+        fake_gw.pull_request.return_value = {
+            "number": 7, "title": "Generic CI", "state": "open", "merged": False,
+            "url": "https://example.com/pull/7", "head_sha": "a" * 40,
+            "check_runs": [{"name": "tests", "status": "completed", "conclusion": "success"}],
+            "commit_status": None,
+        }
+        fake_gw.default_branch_status.return_value = {
+            "branch": "main", "head_sha": "b" * 40, "url": "https://example.com/commit/b",
+            "check_runs": [{"name": "privacy", "status": "completed", "conclusion": "success"}],
+            "commit_status": None,
+        }
+        bench = wb_server.Workbench(self.config, self.state, gateway_factory=lambda _p, _pr: fake_gw)
+        desks = bench.project("alpha")
+
+        targets, error = desks.send_meeting("Hello @reviewer", ["builder", "reviewer"])
+        self.assertIsNone(error)
+        self.assertEqual(targets, ["reviewer"])
+        self.assertTrue(self._wait_for(lambda: not desks.adapters["reviewer"].working))
+        self.assertTrue(any(m.get("speaker") == "reviewer" for m in bench.store.messages("alpha", "meeting")))
+
+        ci_pr = desks.refresh_pr(7)
+        self.assertEqual((ci_pr["pr"]["number"], ci_pr["pr"]["result"]), (7, "success"))
+        ci_main = desks.refresh_default()
+        self.assertEqual((ci_main["master"]["branch"], ci_main["master"]["result"]), ("main", "success"))
+        self.assertEqual([p["id"] for p in desks.setup_check("builder")["pills"]],
+                         ["cli", "workspace", "git", "gateway"])
+
+    def test_http_guards_demo_config_and_not_in_mcp(self):
+        demo = wb_server.demo_config(self.repo)
+        self.assertTrue(demo["demo_mode"])
+        handler = type("H", (wb_server.Handler,), {"bench": self.bench})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        handler.port = port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            def req(method, path, body=None, **headers):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                headers.setdefault("Host", f"127.0.0.1:{port}")
+                payload = None if body is None else json.dumps(body)
+                conn.request(method, path, payload, {k.replace("_", "-"): v for k, v in headers.items()})
+                resp = conn.getresponse()
+                data = json.loads(resp.read() or b"{}")
+                conn.close()
+                return resp.status, data
+
+            self.assertEqual(req("GET", "/api/health"), (200, {"ok": True}))
+            self.assertEqual(req("GET", "/api/state", Host="evil.example")[0], 403)
+            self.assertEqual(req("GET", "/../server.py")[0], 404)
+            self.assertEqual(req("POST", "/api/conversations/builder", {"project": "alpha", "text": "hi"})[0], 403)
+            self.assertEqual(req("POST", "/api/conversations/builder", {"project": "alpha", "text": "hi"},
+                                 X_Workbench="1", Origin="http://evil.example")[0], 403)
+            self.assertEqual(req("POST", "/api/conversations/builder", {"project": "alpha", "text": "hi"},
+                                 X_Workbench="1", Origin=f"http://127.0.0.1:{port}")[0], 200)
+            self.assertTrue(self._wait_for(lambda: not self.bench.project("alpha").adapters["builder"].working))
+            self.assertEqual(req("POST", "/api/ui", {"project": "alpha", "theme": "bad"}, X_Workbench="1")[0], 400)
+            self.assertEqual(req("POST", "/api/ui", {"project": "alpha", "theme": "dark"}, X_Workbench="1")[0], 200)
+            self.assertEqual(req("POST", "/api/server/shutdown", {})[0], 403)
+            with patch.object(wb_server.threading, "Timer") as timer:
+                self.assertEqual(req("POST", "/api/server/shutdown", {}, X_Workbench="1")[0], 200)
+            timer.assert_called_once()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Workbench is CLI-only and never exposed as an MCP tool.
+        tools = rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, Mock())["result"]["tools"]
+        self.assertEqual({t["name"] for t in tools}, {"pull_request_status", "default_branch_status"})
+
+    def test_roundtable_usage_contributions_and_asset_audit(self):
+        import struct
+        import zlib
+        from workbench_core import assets as wb_assets
+        from workbench_core import stats as wb_stats
+
+        # 1. Roundtable discussion & summary
+        desks = self.bench.project("alpha")
+        self.bench.save_ui("alpha", {"meeting_agenda": "Architecture review"})
+        targets, err = desks.discuss_round(["builder", "reviewer"])
+        self.assertIsNone(err)
+        self.assertEqual(targets, ["builder", "reviewer"])
+        self.assertTrue(self._wait_for(lambda: not desks.roundtable_active and not any(a.working for a in desks.adapters.values())))
+        who, err2 = desks.summarize_meeting(["builder", "reviewer"])
+        self.assertIsNone(err2)
+        self.assertEqual(who, "builder")
+        self.assertTrue(self._wait_for(lambda: not desks.adapters["builder"].working))
+
+        # 2. Token usage & contributions heatmap
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Builder"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "builder[bot]@users.noreply.github.com"], check=True)
+        (self.repo / "README.md").write_text("# Alpha\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "Init"], check=True)
+
+        wb_stats.record_usage(self.bench.store, "alpha", "builder",
+                              {"input_tokens": 200, "output_tokens": 100, "total_tokens": 300})
+        usage = self.bench.usage_stats("alpha")
+        builder_u = next(a for a in usage["agents"] if a["id"] == "builder")
+        self.assertEqual(builder_u["today"]["total_tokens"], 300)
+        contrib = self.bench.contribution_stats(weeks=4, fresh=True)
+        self.assertEqual(contrib["totals"]["all"], 1)
+
+        # 3. Desk Git summary & Art Wall + PNG pixel/C2PA audit
+        sprites = self.repo / "assets" / "drafts" / "sprites"
+        cards = self.repo / "assets" / "drafts" / "cards"
+        sprites.mkdir(parents=True)
+        cards.mkdir(parents=True)
+
+        def chunk(ctype, payload):
+            crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+            return struct.pack(">I4s", len(payload), ctype) + payload + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)
+        raw = bytes([0, 200, 50, 50, 255, 0, 0, 0, 0, 0, 50, 180, 90, 255, 50, 180, 90, 128])
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"c2pa", b"manifest") + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        (sprites / "orb.png").write_bytes(png)
+        (cards / "orb.md").write_text("# Orb\nElement: Aether\n", encoding="utf-8")
+
+        st = self.bench.state("alpha")
+        self.assertGreaterEqual(st["desks"][0]["dirty_count"], 1)
+        self.assertTrue(desks.inspect_git("builder")["ok"])
+
+        listing = desks.list_assets(fresh=True)
+        self.assertEqual(listing["total"], 1)
+        item = listing["assets"][0]
+        self.assertEqual((item["width"], item["height"]), (2, 2))
+        self.assertEqual(item["companion"]["name"], "orb.md")
+        detail = desks.asset_detail("builder", "assets/drafts/sprites/orb.png")
+        self.assertIn("Element: Aether", detail["companion"]["text"])
+
+        audit = desks.audit_asset("builder", "assets/drafts/sprites/orb.png")
+        self.assertEqual(audit["png_stats"]["black_touching_art"], 1)
+        self.assertIn("Embedded metadata detected", audit["report"])
+        with self.assertRaises(wb_assets.AssetError):
+            desks.asset_raw("builder", "../workbench.toml")
