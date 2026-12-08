@@ -109,7 +109,7 @@ Both revoke their token when they finish or fail.
 
 ## Local Workbench
 
-Run a local-only browser office UI for read-only planning chats, multi-desk Meeting Room discussions, setup health pills, and CI status cards. Try it right away in offline demo mode with no configuration file:
+Run a local-only browser office UI for read-only planning chats, roundtable Meeting Room brainstorming (agenda, 1-round sequential discussion, summary), at-a-glance desk Git strips and diff inspection, multi-workspace Art Wall & pixel/metadata Lightbox inspector (1×–16× zoom/pan, nearest-neighbor toggle, 3×3 tile seam preview, side-by-side A/B compare, paired `.md`/`.json` brief viewer, pure-stdlib PNG pixel & C2PA metadata audit), provider token usage meters, a 20-week local Git contributions heatmap, setup health pills, and CI status cards. Try it right away in offline demo mode with no configuration file:
 
 ```text
 workforce-gateway workbench --demo

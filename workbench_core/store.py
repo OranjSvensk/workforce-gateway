@@ -19,7 +19,7 @@ class Store:
     def __init__(self, root: Path):
         self.root = Path(root)
         (self.root / "conversations").mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cache = {}
 
     def _path(self, project, desk):
@@ -74,10 +74,11 @@ class Store:
 
     def read_json(self, name, default):
         path = self.root / f"{name}.json"
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return default
+        with self._lock:
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                return default
 
     def write_json(self, name, value):
         path = self.root / f"{name}.json"
@@ -85,3 +86,13 @@ class Store:
         with self._lock:
             temp.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
             temp.replace(path)
+
+    def update_json(self, name, default_factory, mutator):
+        """Atomically read, mutate, and replace a JSON state file under one lock."""
+        with self._lock:
+            doc = self.read_json(name, None)
+            if doc is None:
+                doc = default_factory() if callable(default_factory) else dict(default_factory)
+            result = mutator(doc)
+            self.write_json(name, doc)
+            return doc if result is None else result

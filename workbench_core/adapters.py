@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import stats
 from .store import now
 
 PLANNING_PREAMBLE = (
@@ -27,26 +28,30 @@ PLANNING_PREAMBLE = (
 )
 MEETING_PREAMBLE = (
     "You are {name} ({role}) in the Workbench Meeting Room for project {project}. "
-    "Attendees in this meeting: {attendees}. "
+    "Attendees in this meeting: {attendees}. {agenda_line}"
     "This is a shared planning discussion only: do not edit files, run Git write commands, "
     "or push. Reply as {name} only, concisely and in plain English.\n\n"
-    "Recent meeting transcript:\n{transcript}\n\nRespond to the latest message."
+    "Recent meeting transcript:\n{transcript}\n\n{instruction}"
 )
 TURN_TIMEOUT = 600
 
 
 def child_env():
     """Environment for a provider CLI with inherited Git selectors and parent markers stripped."""
-    return {k: v for k, v in os.environ.items()
-            if not k.upper().startswith(("GIT_DIR", "GIT_WORK_TREE", "CLAUDECODE", "CLAUDE_CODE_"))}
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.upper().startswith(("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG",
+                                     "CLAUDECODE", "CLAUDE_CODE_"))
+    }
 
 
 class Adapter:
     kind = "stand-in"
 
-    def __init__(self, project, desk_id, identity, workspace, store):
+    def __init__(self, project, desk_id, identity, workspace, store, context_fn=None):
         self.project, self.desk_id, self.identity = project, desk_id, identity
         self.workspace, self.store = workspace, store
+        self.context_fn = context_fn
         self.working = False
         self.lock = threading.Lock()
 
@@ -54,10 +59,10 @@ class Adapter:
         return self.store.read_json("sessions", {}).get(f"{self.project}--{self.desk_id}", {})
 
     def _save_session(self, **changes):
-        sessions = self.store.read_json("sessions", {})
         key = f"{self.project}--{self.desk_id}"
-        sessions[key] = {**sessions.get(key, {}), **changes}
-        self.store.write_json("sessions", sessions)
+        def mutate(sessions):
+            sessions[key] = {**sessions.get(key, {}), **changes}
+        self.store.update_json("sessions", dict, mutate)
 
     def status(self):
         return {"connection": "stand-in", "working": False, "confirmed_at": None,
@@ -73,6 +78,7 @@ class Adapter:
         if self.working:
             return f"{self.identity['name']} is still replying."
         self._save_session(thread_id=None, last_error=None)
+        stats.reset_thread_usage(self.store, self.project, self.desk_id)
         self.store.append(self.project, self.desk_id, "system",
                           "Started a fresh thread. Earlier messages stay in the log above.")
         return None
@@ -158,6 +164,7 @@ class CLIAdapter(Adapter):
 
     def _meeting_turn(self, prompt, on_done):
         started = time.monotonic()
+        self._last_usage = None
         try:
             reply, _, error = self.run_turn(None, prompt)
         except subprocess.TimeoutExpired:
@@ -165,9 +172,11 @@ class CLIAdapter(Adapter):
         except OSError as problem:
             reply, error = None, f"{self.label} could not start: {problem}"
         seconds = round(time.monotonic() - started)
+        usage = stats.record_usage(self.store, self.project, self.desk_id, self._last_usage, seconds=seconds)
         if reply and not error:
+            extra = {"usage": usage} if usage else {}
             self.store.append(self.project, "meeting", "agent", reply,
-                              speaker=self.desk_id, speaker_name=self.identity["name"], seconds=seconds)
+                              speaker=self.desk_id, speaker_name=self.identity["name"], seconds=seconds, **extra)
             self._save_session(confirmed_at=now(), last_error=None)
         else:
             message = error or f"{self.label} finished without a reply."
@@ -185,8 +194,14 @@ class CLIAdapter(Adapter):
 
     def _turn(self, text):
         thread_id = self._session().get("thread_id")
-        prompt = text if thread_id else PLANNING_PREAMBLE + text
+        if thread_id:
+            prompt = text
+        else:
+            note = (self.context_fn() or "").strip() if callable(self.context_fn) else ""
+            extra = f"[Project context: {note}]\n\n" if note else ""
+            prompt = PLANNING_PREAMBLE + extra + text
         started = time.monotonic()
+        self._last_usage = None
         try:
             reply, thread_id, error = self.run_turn(thread_id, prompt)
         except subprocess.TimeoutExpired:
@@ -194,8 +209,10 @@ class CLIAdapter(Adapter):
         except OSError as problem:
             reply, error = None, f"{self.label} could not start: {problem}"
         seconds = round(time.monotonic() - started)
+        usage = stats.record_usage(self.store, self.project, self.desk_id, self._last_usage, seconds=seconds)
         if reply and not error:
-            self.store.append(self.project, self.desk_id, "agent", reply, seconds=seconds)
+            extra = {"usage": usage} if usage else {}
+            self.store.append(self.project, self.desk_id, "agent", reply, seconds=seconds, **extra)
             self._save_session(thread_id=thread_id, confirmed_at=now(), last_error=None, turn_open=False)
         else:
             message = error or f"{self.label} finished without a reply."
@@ -241,6 +258,16 @@ class CodexAdapter(CLIAdapter):
                     item = event.get("item", {})
                     if item.get("type") in ("agent_message", "assistant_message") and item.get("text"):
                         reply = item["text"]
+                elif kind == "turn.completed" and isinstance(event.get("usage"), dict):
+                    u = event["usage"]
+                    inp = int(u.get("input_tokens") or 0)
+                    out = int(u.get("output_tokens") or 0)
+                    self._last_usage = {
+                        "input_tokens": inp,
+                        "output_tokens": out,
+                        "cache_read_tokens": int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0),
+                        "total_tokens": int(u.get("total_tokens") or (inp + out)),
+                    }
                 elif kind in ("turn.failed", "error"):
                     detail = event.get("error") or event.get("message") or "Codex reported an error."
                     error = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
@@ -272,6 +299,16 @@ class ClaudeAdapter(CLIAdapter):
         except (json.JSONDecodeError, IndexError):
             return None, thread_id, f"Claude Code exited with code {result.returncode}: {self._tail(result)}"
         thread_id = data.get("session_id") or thread_id
+        if isinstance(data.get("usage"), dict):
+            u = data["usage"]
+            inp = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+            out = int(u.get("output_tokens") or 0)
+            self._last_usage = {
+                "input_tokens": inp,
+                "output_tokens": out,
+                "cache_read_tokens": int(u.get("cache_read_input_tokens") or 0),
+                "total_tokens": inp + out,
+            }
         if data.get("is_error") or data.get("subtype") not in (None, "success"):
             detail = data.get("result") or data.get("subtype") or "Claude Code reported an error."
             return None, thread_id, str(detail)[:300]
@@ -307,6 +344,18 @@ class AgyAdapter(CLIAdapter):
         if data is None:
             return None, thread_id, f"Antigravity CLI exited with code {result.returncode}: {self._tail(result)}"
         thread_id = data.get("conversation_id") or thread_id
+        stats_obj = data.get("stats") or data.get("usage")
+        if isinstance(stats_obj, dict):
+            inp = int(stats_obj.get("input_tokens") or stats_obj.get("prompt_tokens") or 0)
+            out = int(stats_obj.get("output_tokens") or stats_obj.get("candidates_tokens") or 0)
+            think = int(stats_obj.get("thinking_tokens") or stats_obj.get("thoughts_tokens") or 0)
+            self._last_usage = {
+                "input_tokens": inp,
+                "output_tokens": out,
+                "thinking_tokens": think,
+                "cache_read_tokens": int(stats_obj.get("cache_read_tokens") or stats_obj.get("cached_tokens") or 0),
+                "total_tokens": int(stats_obj.get("total_tokens") or (inp + out + think)),
+            }
         if data.get("status") != "SUCCESS" or data.get("error"):
             detail = data.get("error") or data.get("status") or "Antigravity CLI reported an error."
             return None, thread_id, str(detail)[:300]

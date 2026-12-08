@@ -10,11 +10,14 @@ import os
 import re
 import subprocess
 import threading
+import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import assets, stats
 from .adapters import ADAPTERS, MEETING_PREAMBLE
 from .store import Store, now
 
@@ -27,8 +30,8 @@ TYPES = {
 }
 CI_GOOD = {"success", "skipped", "neutral"}
 NAME = re.compile(r"[\w-]{1,64}")
-UI_GLOBAL = ("view", "reduced_motion", "project", "theme", "hidden_projects")
-UI_PER_PROJECT = ("open_agent", "pr_number", "meeting_attendees")
+UI_GLOBAL = ("view", "reduced_motion", "project", "theme", "hidden_projects", "token_budgets", "sound")
+UI_PER_PROJECT = ("open_agent", "pr_number", "meeting_attendees", "meeting_agenda", "asset_config")
 MEETING_CONTEXT_LIMIT = 16
 MEETING_MESSAGE_CHARS = 1200
 
@@ -37,16 +40,146 @@ class WorkbenchConfigError(ValueError):
     """Raised when a workbench.toml file is invalid."""
 
 
-def git(workspace, *args):
+def _clean_git_env():
+    env = os.environ.copy()
+    for key in list(env):
+        upper = key.upper()
+        if upper in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"} or upper.startswith("GIT_CONFIG_"):
+            del env[key]
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
+def git(workspace, *args, timeout=12):
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(workspace), *args],
-            capture_output=True, text=True, timeout=15,
+            env=_clean_git_env(), capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="replace",
         )
         return result.stdout.strip() if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def git_desk_summary(workspace, default_branch="main"):
+    """Return compact local Git status for a desk without network calls."""
+    ws = Path(workspace)
+    summary = {
+        "folder": ws.name,
+        "branch": None,
+        "head_sha": None,
+        "detached": False,
+        "dirty_count": 0,
+        "ahead": 0,
+        "behind": 0,
+        "unpushed": 0,
+    }
+    if not ws.is_dir():
+        return summary
+
+    st = git(ws, "status", "--porcelain=v2", "--branch")
+    upstream = None
+    up_ahead = up_behind = None
+    if st is not None:
+        dirty = 0
+        for line in st.splitlines():
+            if line.startswith("# branch.oid "):
+                oid = line[13:].strip()
+                if oid != "(initial)":
+                    summary["head_sha"] = oid
+            elif line.startswith("# branch.head "):
+                head = line[14:].strip()
+                summary["detached"] = head == "(detached)"
+                summary["branch"] = "HEAD" if summary["detached"] else head
+            elif line.startswith("# branch.upstream "):
+                upstream = line[18:].strip()
+            elif line.startswith("# branch.ab "):
+                parts = line[12:].strip().split()
+                if len(parts) == 2:
+                    try:
+                        up_ahead = abs(int(parts[0]))
+                        up_behind = abs(int(parts[1]))
+                    except ValueError:
+                        pass
+            elif line and not line.startswith("#"):
+                dirty += 1
+        summary["dirty_count"] = dirty
+    else:
+        branch = git(ws, "rev-parse", "--abbrev-ref", "HEAD")
+        summary["branch"] = branch
+        summary["head_sha"] = git(ws, "rev-parse", "HEAD")
+        summary["detached"] = branch == "HEAD"
+
+    branch = summary["branch"]
+    expected_default_up = f"origin/{default_branch}"
+    if upstream == expected_default_up and up_ahead is not None and up_behind is not None:
+        summary["ahead"] = up_ahead
+        summary["behind"] = up_behind
+    else:
+        counts = git(ws, "rev-list", "--left-right", "--count", f"{expected_default_up}...HEAD")
+        if counts:
+            parts = counts.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                summary["behind"] = int(parts[0])
+                summary["ahead"] = int(parts[1])
+
+    if branch and branch not in ("HEAD", default_branch):
+        expected_branch_up = f"origin/{branch}"
+        if upstream == expected_branch_up and up_ahead is not None:
+            summary["unpushed"] = up_ahead
+        else:
+            remote_ref = git(ws, "rev-parse", "--verify", f"refs/remotes/origin/{branch}")
+            if remote_ref:
+                unpushed_str = git(ws, "rev-list", "--count", f"origin/{branch}..HEAD")
+                summary["unpushed"] = int(unpushed_str) if unpushed_str and unpushed_str.isdigit() else 0
+            else:
+                summary["unpushed"] = summary["ahead"]
+    return summary
+
+
+def inspect_desk_git(workspace, default_branch="main"):
+    """Read-only branch status, diff stat, and recent commits for one desk."""
+    ws = Path(workspace)
+    if not ws.is_dir():
+        return {"ok": False, "error": f"Workspace folder does not exist: {ws}"}
+    branch = git(ws, "rev-parse", "--abbrev-ref", "HEAD") or "detached"
+    status = git(ws, "status", "--short") or "(clean working tree)"
+    diff_stat = git(ws, "diff", "--stat") or "(no unstaged diff)"
+    recent = git(ws, "log", "-n", "8", "--oneline") or ""
+    ahead = git(ws, "log", "-n", "8", "--oneline", f"origin/{default_branch}..HEAD") or ""
+    return {
+        "ok": True,
+        "workspace": str(ws),
+        "branch": branch,
+        "status": status,
+        "diff_stat": diff_stat,
+        "ahead_commits": [line for line in ahead.splitlines() if line.strip()],
+        "recent_commits": [line for line in recent.splitlines() if line.strip()],
+    }
+
+
+def match_cached_pr(branch, ci_data):
+    """Match a desk's branch against cached PR reads for this project."""
+    if not branch or branch == "HEAD":
+        return None
+    prs = dict((ci_data or {}).get("prs") or {})
+    latest = (ci_data or {}).get("pr") or {}
+    if latest.get("number"):
+        prs.setdefault(str(latest["number"]), latest)
+    for entry in prs.values():
+        if (entry.get("head_branch") or "").casefold() == branch.casefold():
+            state = "merged" if entry.get("merged") else ("draft" if entry.get("draft") else (entry.get("state") or "open"))
+            return {
+                "number": entry["number"],
+                "state": state,
+                "result": entry.get("result") or "unknown",
+                "title": entry.get("title") or "",
+                "head_sha": entry.get("head_sha") or "",
+                "url": entry.get("url") or "",
+                "checked_at": entry.get("checked_at"),
+            }
+    return None
 
 
 def summarize_ci(runs, commit_status=None):
@@ -75,6 +208,7 @@ def demo_config(workspace=None):
                 "default_branch": "main",
                 "gateway_config": None,
                 "gateway_profile": None,
+                "assets": None,
                 "desks": {
                     "builder": {
                         "name": "Builder", "label": "Demo CLI", "adapter": "demo",
@@ -98,7 +232,7 @@ def load_workbench_config(path: Path, gateway_config=None, gateway_profile=None)
     """Read and validate workbench.toml relative to its containing folder."""
     path = Path(path).resolve()
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise WorkbenchConfigError(f"Could not read workbench config {path}: {error}") from error
     base = path.parent
@@ -140,11 +274,18 @@ def load_workbench_config(path: Path, gateway_config=None, gateway_profile=None)
             if not gw_path.is_absolute():
                 gw_path = (base / gw_path).resolve()
             gw_cfg = str(gw_path)
+        asset_cfg = None
+        if isinstance(pdata.get("assets"), dict):
+            try:
+                asset_cfg = assets.validate_asset_config(pdata["assets"])
+            except assets.AssetError as error:
+                raise WorkbenchConfigError(f"Invalid [projects.{pid}.assets]: {error}") from error
         projects[pid] = {
             "repository": str(pdata.get("repository") or pid),
             "default_branch": str(pdata.get("default_branch") or "main"),
             "gateway_config": gw_cfg,
             "gateway_profile": pdata.get("gateway_profile") or gateway_profile,
+            "assets": asset_cfg,
             "desks": desks,
         }
     if not projects:
@@ -173,23 +314,96 @@ def default_backup_dir():
 
 
 class ProjectDesks:
-    """The desks, conversations, setup checks, and CI cards of one configured project."""
+    """The desks, conversations, assets, setup checks, and CI cards of one configured project."""
 
     def __init__(self, bench, project):
         self.bench, self.project = bench, project
+        self._roundtable_lock = threading.Lock()
+        self.roundtable_active = False
+        self.active_speaker = None
+        self._assets_cache = None
         target = bench.config["projects"][project]
         self.adapters = {}
         for desk_id, info in target["desks"].items():
             kind = bench.adapter_overrides.get(desk_id, info["adapter"])
-            self.adapters[desk_id] = ADAPTERS[kind](project, desk_id, info, info["workspace"], bench.store)
+            self.adapters[desk_id] = ADAPTERS[kind](
+                project, desk_id, info, info["workspace"], bench.store,
+                context_fn=self.asset_preamble_hint,
+            )
             self.adapters[desk_id].recover()
+
+    def worktree_sources(self):
+        target = self.bench.config["projects"][self.project]
+        return [
+            {
+                "source": desk_id,
+                "label": info["name"],
+                "color": info["color"],
+                "path": Path(info["workspace"]),
+            }
+            for desk_id, info in target["desks"].items()
+        ]
+
+    def asset_config(self):
+        target = self.bench.config["projects"][self.project]
+        return assets.resolve_asset_config(target, self.bench.ui(self.project), self.worktree_sources())
+
+    def asset_preamble_hint(self):
+        return assets.format_asset_preamble_hint(self.asset_config())
+
+    def list_assets(self, fresh=False):
+        now_m = time.monotonic()
+        if not fresh and self._assets_cache and (now_m - self._assets_cache[0]) < 3.0:
+            return self._assets_cache[1]
+        data = assets.list_project_assets(self.worktree_sources(), self.asset_config())
+        self._assets_cache = (now_m, data)
+        return data
+
+    def invalidate_assets_cache(self):
+        self._assets_cache = None
+
+    def asset_detail(self, source, rel_path):
+        return assets.inspect_asset_detail(self.worktree_sources(), source, rel_path, self.asset_config())
+
+    def asset_raw(self, source, rel_path):
+        _, _, full, _ = assets.resolve_worktree_file(
+            self.worktree_sources(), source, rel_path, set(assets.IMAGE_TYPES),
+        )
+        return full, assets.IMAGE_TYPES[full.suffix.lower()]
+
+    def audit_asset(self, source, rel_path, compare_source=None, compare_path=None):
+        return assets.audit_asset(
+            self.worktree_sources(), source, rel_path,
+            compare_source=compare_source, compare_path=compare_path,
+        )
+
+    def inspect_git(self, desk_id):
+        target = self.bench.config["projects"][self.project]
+        return inspect_desk_git(target["desks"][desk_id]["workspace"], target["default_branch"])
 
     def desks(self):
         target = self.bench.config["projects"][self.project]
+        default_branch = target["default_branch"]
+        desk_ids = list(self.adapters.keys())
+        if len(desk_ids) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(desk_ids))) as pool:
+                results = list(pool.map(
+                    lambda d: git_desk_summary(target["desks"][d]["workspace"], default_branch),
+                    desk_ids,
+                ))
+            summaries = dict(zip(desk_ids, results))
+        else:
+            summaries = {d: git_desk_summary(target["desks"][d]["workspace"], default_branch) for d in desk_ids}
+
+        ci_data = self.bench.ci(self.project)
         desks = []
         for desk_id, adapter in self.adapters.items():
             info = target["desks"][desk_id]
-            branch = git(info["workspace"], "rev-parse", "--abbrev-ref", "HEAD")
+            s = summaries[desk_id]
+            pr = match_cached_pr(s["branch"], ci_data)
+            unpushed = s["unpushed"]
+            if pr and pr.get("head_sha") and s.get("head_sha") == pr["head_sha"]:
+                unpushed = 0
             desks.append({
                 "id": desk_id,
                 "name": info["name"],
@@ -197,7 +411,14 @@ class ProjectDesks:
                 "color": info["color"],
                 "role": info["role"],
                 "workspace": info["workspace"],
-                "branch": branch,
+                "folder": s["folder"],
+                "branch": s["branch"],
+                "detached": s["detached"],
+                "dirty_count": s["dirty_count"],
+                "ahead": s["ahead"],
+                "behind": s["behind"],
+                "unpushed": unpushed,
+                "pr": pr,
                 "checked_at": now(),
                 "adapter": adapter.kind,
                 "status": adapter.status(),
@@ -205,7 +426,7 @@ class ProjectDesks:
         return {
             "project": self.project,
             "repository": target["repository"],
-            "default_branch": target["default_branch"],
+            "default_branch": default_branch,
             "has_gateway": bool(target.get("gateway_config")),
             "desks": desks,
             "latest": self.latest_ids(),
@@ -236,7 +457,7 @@ class ProjectDesks:
             wt_pill = {"id": "workspace", "label": "Workspace", "level": "bad", "detail": f"Not a Git repo: {ws}"}
             git_pill = {"id": "git", "label": "Git ID", "level": "bad", "detail": "Workspace unavailable"}
         else:
-            dirty = [l for l in (git(ws, "status", "--short") or "").splitlines() if l.strip()]
+            dirty = [line for line in (git(ws, "status", "--short") or "").splitlines() if line.strip()]
             branch = git(ws, "rev-parse", "--abbrev-ref", "HEAD") or "detached"
             wt_pill = (
                 {"id": "workspace", "label": "Workspace", "level": "warn",
@@ -284,6 +505,9 @@ class ProjectDesks:
             "messages": self.bench.store.messages(self.project, "meeting", after),
             "working": {a: ad.working for a, ad in self.adapters.items()},
             "attendees": self.meeting_attendees(),
+            "agenda": self.bench.ui(self.project).get("meeting_agenda") or "",
+            "roundtable": self.roundtable_active,
+            "active_speaker": self.active_speaker,
         }
 
     def _meeting_transcript(self):
@@ -302,7 +526,24 @@ class ProjectDesks:
             lines.append(f"{speaker}: {body}")
         return "\n".join(lines) or "(no earlier messages)"
 
+    def _build_meeting_prompt(self, desk_id, seated, instruction):
+        adapter = self.adapters[desk_id]
+        attendee_names = ", ".join(self.adapters[a].identity["name"] for a in seated)
+        agenda = (self.bench.ui(self.project).get("meeting_agenda") or "").strip()
+        agenda_line = (f"Meeting agenda: {agenda}. " if agenda else "") + self.asset_preamble_hint()
+        return MEETING_PREAMBLE.format(
+            name=adapter.identity["name"],
+            role=adapter.identity.get("role") or adapter.identity.get("label", "Assistant"),
+            project=self.project,
+            attendees=attendee_names,
+            agenda_line=agenda_line,
+            transcript=self._meeting_transcript(),
+            instruction=instruction,
+        )
+
     def send_meeting(self, text, attendees=None):
+        if self.roundtable_active:
+            return None, "A roundtable discussion turn is already in progress."
         seated = self.meeting_attendees(attendees)
         if not seated:
             return None, "Choose at least one desk to sit at the meeting table."
@@ -315,22 +556,75 @@ class ProjectDesks:
             return None, f"{', '.join(busy)} {'is' if len(busy) == 1 else 'are'} still replying."
         self.bench.save_ui(self.project, {"meeting_attendees": seated})
         self.bench.store.append(self.project, "meeting", "user", text, attendees=targets)
-        attendee_names = ", ".join(self.adapters[a].identity["name"] for a in seated)
-        transcript = self._meeting_transcript()
         for desk_id in targets:
-            adapter = self.adapters[desk_id]
-            prompt = MEETING_PREAMBLE.format(
-                name=adapter.identity["name"],
-                role=adapter.identity.get("role") or adapter.identity.get("label", "Assistant"),
-                project=self.project,
-                attendees=attendee_names,
-                transcript=transcript,
-            )
-            error = adapter.send_meeting(prompt)
+            prompt = self._build_meeting_prompt(desk_id, seated, "Respond to the latest message.")
+            error = self.adapters[desk_id].send_meeting(prompt)
             if error:
                 self.bench.store.append(self.project, "meeting", "system", error,
-                                        speaker=desk_id, speaker_name=adapter.identity["name"])
+                                        speaker=desk_id, speaker_name=self.adapters[desk_id].identity["name"])
         return targets, None
+
+    def discuss_round(self, attendees=None):
+        """Run one sequential brainstorming round across seated live desks."""
+        seated = self.meeting_attendees(attendees)
+        live = [a for a in seated if self.adapters[a].kind != "stand-in"]
+        if len(live) < 2:
+            return None, "Seat at least two live desks to run a roundtable discussion."
+        if not self._roundtable_lock.acquire(blocking=False):
+            return None, "A roundtable discussion turn is already in progress."
+        busy = [self.adapters[a].identity["name"] for a in live if self.adapters[a].working]
+        if busy:
+            self._roundtable_lock.release()
+            return None, f"{', '.join(busy)} {'is' if len(busy) == 1 else 'are'} still replying."
+        self.bench.save_ui(self.project, {"meeting_attendees": seated})
+        self.roundtable_active = True
+        names = ", ".join(self.adapters[a].identity["name"] for a in live)
+        self.bench.store.append(self.project, "meeting", "system", f"Roundtable discussion (1 round): {names}.")
+
+        def run_sequence():
+            try:
+                for desk_id in live:
+                    self.active_speaker = desk_id
+                    done = threading.Event()
+                    prompt = self._build_meeting_prompt(
+                        desk_id, seated,
+                        "Build on or constructively challenge the other attendees' latest points in this "
+                        "brainstorming round. Keep it concise (3–6 sentences) and hand the floor onward.",
+                    )
+                    error = self.adapters[desk_id].send_meeting(prompt, on_done=done.set)
+                    if error:
+                        self.bench.store.append(self.project, "meeting", "system", error,
+                                                speaker=desk_id, speaker_name=self.adapters[desk_id].identity["name"])
+                    else:
+                        done.wait(timeout=620)
+            finally:
+                self.active_speaker = None
+                self.roundtable_active = False
+                self._roundtable_lock.release()
+
+        threading.Thread(target=run_sequence, daemon=True).start()
+        return live, None
+
+    def summarize_meeting(self, attendees=None):
+        """Ask the first seated live desk to summarize agreed points and next steps."""
+        if self.roundtable_active:
+            return None, "Wait for the roundtable turn to finish before summarizing."
+        seated = self.meeting_attendees(attendees)
+        live = [a for a in seated if self.adapters[a].kind != "stand-in"]
+        if not live:
+            return None, "Seat at least one live desk to summarize the meeting."
+        desk_id = live[0]
+        if self.adapters[desk_id].working:
+            return None, f"{self.adapters[desk_id].identity['name']} is still replying."
+        self.bench.store.append(self.project, "meeting", "system",
+                                f"Requested meeting summary from {self.adapters[desk_id].identity['name']}.")
+        prompt = self._build_meeting_prompt(
+            desk_id, seated,
+            "Summarize this meeting briefly in Markdown with three short sections: "
+            "**Agreed**, **Open questions**, and **Suggested next steps**.",
+        )
+        error = self.adapters[desk_id].send_meeting(prompt)
+        return (None, error) if error else (desk_id, None)
 
     # CI via workforce_gateway (read-only) --------------------------------
     def refresh_pr(self, number):
@@ -343,11 +637,14 @@ class ProjectDesks:
             entry = {
                 "number": data["number"], "title": data.get("title"), "url": data.get("url"),
                 "state": data.get("state"), "merged": data.get("merged"),
+                "draft": bool(data.get("draft")),
+                "head_branch": data.get("head_branch"), "base_branch": data.get("base_branch"),
                 "head_sha": data.get("head_sha"),
                 "result": summarize_ci(runs, data.get("commit_status")),
                 "runs": runs,
                 "checked_at": now(), "error": None,
             }
+            ci.setdefault("prs", {})[str(data["number"])] = entry
         ci["pr"] = entry
         return self.bench.save_ci(self.project, ci)
 
@@ -378,6 +675,7 @@ class Workbench:
         self.gateway_factory = gateway_factory
         self._lock = threading.Lock()
         self._projects = {}
+        self._contrib_cache = {}
         self.default_project = self.projects()[0]
 
     def projects(self):
@@ -394,20 +692,36 @@ class Workbench:
                 self._projects[name] = ProjectDesks(self, name)
             return self._projects[name]
 
+    def usage_stats(self, project):
+        budgets = self.store.read_json("ui", {}).get("token_budgets") or {}
+        return stats.summarize_usage(self.config, self.store, project=project, budgets=budgets)
+
+    def contribution_stats(self, weeks=20, fresh=False):
+        weeks = max(4, min(int(weeks or 20), 52))
+        now_m = time.monotonic()
+        cached = self._contrib_cache.get(weeks)
+        if not fresh and cached and (now_m - cached[0]) < 10.0:
+            return cached[1]
+        data = stats.contributions(self.config, weeks=weeks)
+        self._contrib_cache[weeks] = (now_m, data)
+        return data
+
     def ui(self, project):
         ui = self.store.read_json("ui", {})
         flat = {key: ui[key] for key in UI_GLOBAL if key in ui}
         return {**flat, **ui.get("projects", {}).get(project, {})}
 
     def save_ui(self, project, changes):
-        ui = self.store.read_json("ui", {})
-        mine = ui.setdefault("projects", {}).setdefault(project, {})
-        for key, value in changes.items():
-            if key in UI_PER_PROJECT:
-                mine[key] = value
-            elif key in UI_GLOBAL:
-                ui[key] = value
-        self.store.write_json("ui", ui)
+        def mutate(ui):
+            mine = ui.setdefault("projects", {}).setdefault(project, {})
+            for key, value in changes.items():
+                if key in UI_PER_PROJECT:
+                    mine[key] = value
+                elif key in UI_GLOBAL:
+                    ui[key] = value
+        self.store.update_json("ui", dict, mutate)
+        if "asset_config" in changes and project in self._projects:
+            self._projects[project].invalidate_assets_cache()
         return self.ui(project)
 
     def ci(self, project):
@@ -416,9 +730,9 @@ class Workbench:
         return ci
 
     def save_ci(self, project, value):
-        ci = self.store.read_json("ci", {})
-        ci.setdefault("projects", {})[project] = value
-        self.store.write_json("ci", ci)
+        def mutate(ci):
+            ci.setdefault("projects", {})[project] = value
+        self.store.update_json("ci", dict, mutate)
         return value
 
     def gateway_read(self, project, kind, number=None):
@@ -470,6 +784,12 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _write_bytes(self, body: bytes):
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def _json(self, value, code=200):
         body = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -477,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        self._write_bytes(body)
 
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -506,6 +826,41 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/meeting":
                 after = int(query.get("after", ["0"])[0] or 0)
                 return self._json(desks.meeting_status(after))
+            if url.path == "/api/stats/usage":
+                return self._json(bench.usage_stats(desks.project))
+            if url.path == "/api/stats/contributions":
+                weeks = query.get("weeks", ["20"])[0]
+                fresh = query.get("fresh", ["0"])[0] == "1"
+                return self._json(bench.contribution_stats(int(weeks) if weeks.isdigit() else 20, fresh=fresh))
+            if url.path == "/api/assets":
+                fresh = query.get("fresh", ["0"])[0] == "1"
+                return self._json(desks.list_assets(fresh=fresh))
+            if url.path == "/api/assets/detail":
+                source = query.get("source", [""])[0]
+                rel = query.get("path", [""])[0]
+                try:
+                    return self._json(desks.asset_detail(source, rel))
+                except assets.AssetError as problem:
+                    return self._json({"error": str(problem)}, 404)
+            if url.path == "/api/assets/raw":
+                source = query.get("source", [""])[0]
+                rel = query.get("path", [""])[0]
+                try:
+                    full, mime = desks.asset_raw(source, rel)
+                    raw = full.read_bytes()
+                except (assets.AssetError, OSError) as problem:
+                    return self._json({"error": str(problem)}, 404)
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                return self._write_bytes(raw)
+            match = re.fullmatch(r"/api/desks/(\w+)/git", url.path)
+            if match and match.group(1) in desks.adapters:
+                return self._json(desks.inspect_git(match.group(1)))
             match = re.fullmatch(r"/api/setup-check/(\w+)", url.path)
             if match and match.group(1) in desks.adapters:
                 return self._json(desks.setup_check(match.group(1)))
@@ -527,7 +882,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            return self.wfile.write(body)
+            return self._write_bytes(body)
         return self._json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -564,6 +919,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Attendees must be a list of desk ids."}, 400)
             targets, error = desks.send_meeting(text, attendees)
             return self._json({"error": error} if error else {"ok": True, "targets": targets}, 409 if error else 200)
+        if path == "/api/meeting/discuss":
+            attendees = body.get("attendees")
+            if attendees is not None and not isinstance(attendees, list):
+                return self._json({"error": "Attendees must be a list of desk ids."}, 400)
+            targets, error = desks.discuss_round(attendees)
+            return self._json({"error": error} if error else {"ok": True, "targets": targets}, 409 if error else 200)
+        if path == "/api/meeting/summarize":
+            attendees = body.get("attendees")
+            if attendees is not None and not isinstance(attendees, list):
+                return self._json({"error": "Attendees must be a list of desk ids."}, 400)
+            speaker, error = desks.summarize_meeting(attendees)
+            return self._json({"error": error} if error else {"ok": True, "speaker": speaker}, 409 if error else 200)
+        if path == "/api/assets/audit":
+            try:
+                return self._json(desks.audit_asset(
+                    body.get("source"), body.get("path"),
+                    compare_source=body.get("compare_source"),
+                    compare_path=body.get("compare_path"),
+                ))
+            except assets.AssetError as problem:
+                return self._json({"error": str(problem)}, 400)
         if path == "/api/ui":
             changes = {k: v for k, v in body.items() if k in UI_GLOBAL + UI_PER_PROJECT}
             if "project" in changes and bench.project(changes["project"]) is None:
@@ -574,6 +950,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(changes["hidden_projects"], list):
                     return self._json({"error": "hidden_projects must be a list."}, 400)
                 changes["hidden_projects"] = [p for p in changes["hidden_projects"] if p in bench.projects()]
+            if "token_budgets" in changes:
+                if not isinstance(changes["token_budgets"], dict):
+                    return self._json({"error": "token_budgets must be an object."}, 400)
+                all_desks = set()
+                for p in bench.config["projects"].values():
+                    all_desks.update(p.get("desks", {}).keys())
+                cleaned = {}
+                for did, val in changes["token_budgets"].items():
+                    if did in all_desks and isinstance(val, int) and 1000 <= val <= 50_000_000:
+                        cleaned[did] = val
+                changes["token_budgets"] = cleaned
+            if "asset_config" in changes:
+                try:
+                    changes["asset_config"] = assets.validate_asset_config(changes["asset_config"])
+                except assets.AssetError as problem:
+                    return self._json({"error": str(problem)}, 400)
             return self._json(bench.save_ui(desks.project, changes))
         if path == "/api/ci/pr":
             number = body.get("number")

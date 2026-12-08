@@ -14,6 +14,7 @@
     <button id="manage-projects" type="button" class="ghost small" title="Show or hide projects in the picker">⋯</button>
     <span id="project" class="muted">Workbench</span></div>
   <div class="bar-actions">
+    <button id="sound-toggle" type="button" class="ghost" aria-pressed="false" title="Play a soft chime when a desk finishes replying">Chime: off</button>
     <button id="theme-toggle" type="button" class="ghost" title="Switch Light, Dark, or System theme">Theme: auto</button>
     <button id="motion" class="ghost" aria-pressed="false" title="Reduce motion">Motion: on</button>
     <button id="switch" class="ghost">Full app</button>
@@ -27,6 +28,7 @@
 </div>
 
 <main id="app">
+  <div class="left-col">
   <section id="office" class="office" aria-label="Studio office">
     <div class="wall">
       <span class="prism" aria-hidden="true"></span>
@@ -49,9 +51,15 @@
     <div class="floor-bottom">
       <div class="owner-area">
         <div class="desk owner-desk" aria-label="Your desk">
-          <div class="guest-spot">
-            <div class="chair guest-chair" aria-hidden="true"></div>
-            <div class="visitor" id="visitor" hidden></div>
+          <div class="owner-spots">
+            <div class="owner-spot" title="Operator desk">
+              <div class="chair owner-chair" aria-hidden="true"></div>
+              <div class="owner-avatar" id="owner-avatar" aria-hidden="true"></div>
+            </div>
+            <div class="guest-spot" title="Visiting desk chair">
+              <div class="chair guest-chair" aria-hidden="true"></div>
+              <div class="visitor" id="visitor" hidden></div>
+            </div>
           </div>
           <div class="desktop-surface"><span id="owner-plate" class="plate">You</span></div>
         </div>
@@ -64,6 +72,67 @@
       </div>
     </div>
   </section>
+
+  <section id="art-wall" class="panel art-wall" aria-label="Art Wall and generated assets">
+    <header class="panel-head">
+      <div>
+        <div class="who">Art Wall &amp; Assets</div>
+        <div id="art-sub" class="status-line">Multi-workspace images, sprites, cards &amp; companion briefs</div>
+      </div>
+      <div class="chat-actions">
+        <select id="art-drop-cat" class="art-select" aria-label="Drop subfolder category" title="Optional category subfolder for Copy drop path"></select>
+        <button id="art-copy-drop" type="button" class="ghost small" title="Copy the drop folder path for the selected workspace">Copy drop path</button>
+        <button id="art-config-btn" type="button" class="ghost small" title="Configure per-project asset drop folder and browse roots">Asset folders…</button>
+        <button id="art-refresh-btn" type="button" class="ghost small" title="Re-scan workspace asset folders">Refresh</button>
+      </div>
+    </header>
+    <div class="art-filters">
+      <div id="art-sources" class="actor-pills"></div>
+      <select id="art-stage" class="art-select" aria-label="Filter by stage">
+        <option value="">All stages</option>
+      </select>
+      <select id="art-category" class="art-select" aria-label="Filter by category">
+        <option value="">All categories</option>
+      </select>
+      <label class="pick-chip"><input id="art-only-new" type="checkbox"> New / modified</label>
+      <input id="art-search" type="search" class="art-search" placeholder="Search assets…" aria-label="Search assets">
+    </div>
+    <div id="art-grid" class="art-grid"></div>
+  </section>
+
+  <section id="studio-stats" class="panel studio-stats" aria-label="Studio activity and token usage">
+    <header class="panel-head">
+      <div>
+        <div class="who">Activity &amp; Usage</div>
+        <div id="stats-sub" class="status-line">Local Git contributions across workspaces &amp; provider token usage</div>
+      </div>
+      <div class="chat-actions">
+        <button id="edit-budgets" type="button" class="ghost small" title="Adjust soft daily token budgets">Budgets…</button>
+        <button id="refresh-stats" type="button" class="ghost small" title="Re-scan Git logs and usage">Refresh</button>
+      </div>
+    </header>
+    <div class="stats-block">
+      <div class="stats-label">Token usage (today · 7-day · active thread)</div>
+      <div id="usage-meters" class="usage-grid"></div>
+    </div>
+    <div class="stats-block">
+      <div class="heatmap-head">
+        <div class="stats-label" id="heatmap-summary">Contributions (last 20 weeks)</div>
+        <div class="heatmap-filters">
+          <div id="contrib-actors" class="actor-pills"></div>
+          <select id="contrib-project" aria-label="Filter contributions by repository">
+            <option value="">All repos</option>
+          </select>
+        </div>
+      </div>
+      <div id="contrib-grid" class="contrib-grid" role="img" aria-label="Daily commit contribution grid"></div>
+      <div class="contrib-legend">
+        <span id="contrib-hover" class="muted">Hover a square to inspect commits</span>
+        <span class="legend-scale" aria-hidden="true">Less <i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i> More</span>
+      </div>
+    </div>
+  </section>
+  </div>
 
   <aside id="side" class="side">
     <section id="chat" class="panel chat" aria-label="Conversation">
@@ -78,8 +147,22 @@
         </div>
       </header>
       <div id="meeting-bar" class="meeting-bar" hidden>
-        <span class="muted">Seated:</span>
-        <div id="meeting-picks" class="meeting-picks"></div>
+        <div class="meeting-row">
+          <span class="muted">Seated:</span>
+          <div id="meeting-picks" class="meeting-picks"></div>
+        </div>
+        <div class="meeting-row">
+          <input id="meeting-agenda" type="text" class="agenda-input" maxlength="160"
+            placeholder="Optional meeting agenda / topic…">
+          <button id="meeting-discuss" type="button" class="ghost small"
+            title="Let seated desks respond to each other for one capped brainstorming round">Discuss (1 round)</button>
+          <button id="meeting-summarize" type="button" class="ghost small"
+            title="Summarize agreed points, open questions, and next steps">Summarize</button>
+        </div>
+      </div>
+      <div class="chat-filter-bar">
+        <input id="chat-search" type="search" class="chat-search" placeholder="Filter messages…" aria-label="Filter messages">
+        <span id="chat-search-count" class="muted" hidden></span>
       </div>
       <ol id="messages" class="messages" aria-live="polite"></ol>
       <form id="composer" class="composer">
@@ -134,6 +217,122 @@
       <button type="submit" id="quit-confirm">Stop server</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="budgets-dialog" class="modal small-dialog" aria-labelledby="budgets-title">
+  <form method="dialog" id="budgets-form">
+    <h2 id="budgets-title">Soft daily token budgets</h2>
+    <p class="muted">Sets the scale for each desk's daily usage meter. Advisory only — nothing is hard-blocked.</p>
+    <div id="budgets-fields" class="form-grid"></div>
+    <div class="row">
+      <button type="button" id="budgets-cancel" class="ghost">Cancel</button>
+      <button type="submit">Save budgets</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="git-dialog" class="modal wide-modal" aria-labelledby="git-dialog-title">
+  <form method="dialog">
+    <h2 id="git-dialog-title">Branch &amp; diff inspector</h2>
+    <p id="git-dialog-meta" class="muted"></p>
+    <pre id="git-dialog-out" class="action-out" style="max-height:55vh"></pre>
+    <div class="row">
+      <button type="button" id="git-dialog-close">Close</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="asset-config-dialog" class="modal small-dialog" aria-labelledby="asset-config-title">
+  <form method="dialog" id="asset-config-form">
+    <h2 id="asset-config-title">Project asset folders</h2>
+    <p class="muted">Relative paths inside each desk's workspace. Desks also receive the drop folder in their planning context.</p>
+    <div class="form-grid">
+      <label>Default drop folder (for new drafts)
+        <input id="ac-drop" placeholder="assets/drafts"></label>
+      <label>Folders to scan across workspaces (comma-separated)
+        <input id="ac-roots" placeholder="assets/drafts, assets/audited-sources, assets/final"></label>
+      <label>Category subfolders (comma-separated)
+        <input id="ac-cats" placeholder="sprites, cards, tilesets"></label>
+    </div>
+    <p id="ac-error" class="ci-result failure" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" id="ac-cancel" class="ghost">Cancel</button>
+      <button type="submit">Save folders</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="lightbox-dialog" class="lightbox" aria-labelledby="lb-title">
+  <div class="lb-shell">
+    <header class="lb-bar">
+      <div class="lb-title-wrap">
+        <strong id="lb-title">Asset</strong>
+        <span id="lb-sub" class="muted"></span>
+      </div>
+      <div class="lb-controls">
+        <button type="button" id="lb-prev" class="ghost small" title="Previous asset (←)">◀</button>
+        <button type="button" id="lb-next" class="ghost small" title="Next asset (→)">▶</button>
+        <span class="lb-sep"></span>
+        <button type="button" data-zoom="fit" class="ghost small lb-zoom-btn active">Fit</button>
+        <button type="button" data-zoom="1" class="ghost small lb-zoom-btn">1×</button>
+        <button type="button" data-zoom="2" class="ghost small lb-zoom-btn">2×</button>
+        <button type="button" data-zoom="4" class="ghost small lb-zoom-btn">4×</button>
+        <button type="button" data-zoom="8" class="ghost small lb-zoom-btn">8×</button>
+        <button type="button" data-zoom="16" class="ghost small lb-zoom-btn">16×</button>
+        <span id="lb-zoom-readout" class="muted lb-readout">Fit</span>
+        <button type="button" id="lb-pixel-toggle" class="ghost small" title="Toggle sharp nearest-neighbor pixels vs smooth scaling">Pixelated</button>
+        <select id="lb-bg" class="art-select" aria-label="Backdrop">
+          <option value="checker-dark">Checker (dark)</option>
+          <option value="checker-light">Checker (light)</option>
+          <option value="solid-dark">Solid dark</option>
+          <option value="solid-light">Solid light</option>
+          <option value="game-grass">Game turf</option>
+        </select>
+        <select id="lb-grid" class="art-select" aria-label="Pixel grid overlay">
+          <option value="0">Grid: off</option>
+          <option value="16">Grid: 16px</option>
+          <option value="32">Grid: 32px</option>
+          <option value="64">Grid: 64px</option>
+        </select>
+        <button type="button" id="lb-tile-toggle" class="ghost small" title="Repeat 3×3 to check tile seams">3×3 Tile</button>
+        <select id="lb-compare" class="art-select" aria-label="Side-by-side compare asset">
+          <option value="">Compare: off</option>
+        </select>
+        <button type="button" id="lb-close" class="ghost small">✕ Close</button>
+      </div>
+    </header>
+    <div class="lb-main">
+      <div id="lb-stage" class="lb-stage bg-checker-dark" title="Scroll wheel to zoom · drag to pan">
+        <div id="lb-pane-a" class="lb-pane">
+          <div class="lb-pane-tag" id="lb-tag-a" hidden>A</div>
+          <div id="lb-canvas-a" class="lb-canvas"></div>
+        </div>
+        <div id="lb-pane-b" class="lb-pane" hidden>
+          <div class="lb-pane-tag" id="lb-tag-b">B</div>
+          <div id="lb-canvas-b" class="lb-canvas"></div>
+        </div>
+      </div>
+      <aside class="lb-side">
+        <dl id="lb-meta" class="lb-meta"></dl>
+        <div class="lb-actions">
+          <button type="button" id="lb-discuss" class="small">Discuss in chat</button>
+          <button type="button" id="lb-copy-path" class="ghost small">Copy path</button>
+          <button type="button" id="lb-run-audit" class="ghost small">Run audit</button>
+        </div>
+        <div id="lb-audit-wrap" class="lb-section" hidden>
+          <div class="stats-label">Pixel, seam &amp; metadata audit</div>
+          <pre id="lb-audit-out" class="bridge-pre"></pre>
+        </div>
+        <div id="lb-brief-wrap" class="lb-section" hidden>
+          <div class="bridge-item-head">
+            <span class="stats-label" id="lb-brief-title">Paired brief</span>
+            <button type="button" id="lb-copy-brief" class="ghost small">Copy brief</button>
+          </div>
+          <pre id="lb-brief-out" class="bridge-pre"></pre>
+        </div>
+      </aside>
+    </div>
+  </div>
 </dialog>
 
 <script src="app.js"></script>

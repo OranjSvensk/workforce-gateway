@@ -678,3 +678,70 @@ class WorkbenchCoreTests(unittest.TestCase):
         # Workbench is CLI-only and never exposed as an MCP tool.
         tools = rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, Mock())["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {"pull_request_status", "default_branch_status"})
+
+    def test_roundtable_usage_contributions_and_asset_audit(self):
+        import struct
+        import zlib
+        from workbench_core import assets as wb_assets
+        from workbench_core import stats as wb_stats
+
+        # 1. Roundtable discussion & summary
+        desks = self.bench.project("alpha")
+        self.bench.save_ui("alpha", {"meeting_agenda": "Architecture review"})
+        targets, err = desks.discuss_round(["builder", "reviewer"])
+        self.assertIsNone(err)
+        self.assertEqual(targets, ["builder", "reviewer"])
+        self.assertTrue(self._wait_for(lambda: not desks.roundtable_active and not any(a.working for a in desks.adapters.values())))
+        who, err2 = desks.summarize_meeting(["builder", "reviewer"])
+        self.assertIsNone(err2)
+        self.assertEqual(who, "builder")
+        self.assertTrue(self._wait_for(lambda: not desks.adapters["builder"].working))
+
+        # 2. Token usage & contributions heatmap
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Builder"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "builder[bot]@users.noreply.github.com"], check=True)
+        (self.repo / "README.md").write_text("# Alpha\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "Init"], check=True)
+
+        wb_stats.record_usage(self.bench.store, "alpha", "builder",
+                              {"input_tokens": 200, "output_tokens": 100, "total_tokens": 300})
+        usage = self.bench.usage_stats("alpha")
+        builder_u = next(a for a in usage["agents"] if a["id"] == "builder")
+        self.assertEqual(builder_u["today"]["total_tokens"], 300)
+        contrib = self.bench.contribution_stats(weeks=4, fresh=True)
+        self.assertEqual(contrib["totals"]["all"], 1)
+
+        # 3. Desk Git summary & Art Wall + PNG pixel/C2PA audit
+        sprites = self.repo / "assets" / "drafts" / "sprites"
+        cards = self.repo / "assets" / "drafts" / "cards"
+        sprites.mkdir(parents=True)
+        cards.mkdir(parents=True)
+
+        def chunk(ctype, payload):
+            crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+            return struct.pack(">I4s", len(payload), ctype) + payload + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)
+        raw = bytes([0, 200, 50, 50, 255, 0, 0, 0, 0, 0, 50, 180, 90, 255, 50, 180, 90, 128])
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"c2pa", b"manifest") + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        (sprites / "orb.png").write_bytes(png)
+        (cards / "orb.md").write_text("# Orb\nElement: Aether\n", encoding="utf-8")
+
+        st = self.bench.state("alpha")
+        self.assertGreaterEqual(st["desks"][0]["dirty_count"], 1)
+        self.assertTrue(desks.inspect_git("builder")["ok"])
+
+        listing = desks.list_assets(fresh=True)
+        self.assertEqual(listing["total"], 1)
+        item = listing["assets"][0]
+        self.assertEqual((item["width"], item["height"]), (2, 2))
+        self.assertEqual(item["companion"]["name"], "orb.md")
+        detail = desks.asset_detail("builder", "assets/drafts/sprites/orb.png")
+        self.assertIn("Element: Aether", detail["companion"]["text"])
+
+        audit = desks.audit_asset("builder", "assets/drafts/sprites/orb.png")
+        self.assertEqual(audit["png_stats"]["black_touching_art"], 1)
+        self.assertIn("Embedded metadata detected", audit["report"])
+        with self.assertRaises(wb_assets.AssetError):
+            desks.asset_raw("builder", "../workbench.toml")

@@ -17,6 +17,12 @@ default_branch = "main"
 # gateway_config = "settings.local.toml"
 # gateway_profile = "example"
 
+# Optional: configure repo-relative asset drop and browse folders for the Art Wall & Lightbox.
+# [projects.example.assets]
+# drop_dir = "assets/drafts"
+# roots = ["assets/drafts", "assets/audited-sources", "assets/final"]
+# categories = ["sprites", "cards", "tilesets"]
+
 [projects.example.desks.builder]
 name = "Builder"
 label = "Codex"
