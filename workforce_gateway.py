@@ -19,12 +19,15 @@ from git_identity import Identity, IdentityError, apply_identity, plan_identity
 from git_push import PushError, plan_push, run_pre_push, send_commit, touches_workflows
 
 API = "https://api.github.com"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SCOPES = {name: "read" for name in ("metadata", "pull_requests", "checks", "statuses")}
 CI_SCOPES = {name: "read" for name in ("metadata", "checks", "statuses")}
 METADATA_SCOPE = {"metadata": "read"}
 PUSH_SCOPES = {"metadata": "read", "contents": "write"}
 DRAFT_SCOPES = {"metadata": "read", "contents": "read", "pull_requests": "write"}
+ISSUE_SCOPES = {"metadata": "read", "issues": "write"}
+LABEL_NAME = r"[A-Za-z0-9][A-Za-z0-9 :_.\-]{0,49}"
+MAX_ISSUE_LABELS = 10
 BRANCH = r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 TOOL = {
@@ -78,6 +81,8 @@ def read_config(path, profile=None):
             raise GatewayError(f"Set a positive {field} in the local configuration.")
     if type(config.setdefault("allow_push", False)) is not bool:
         raise GatewayError("Set allow_push to true or false in the local configuration.")
+    if type(config.setdefault("allow_issues", False)) is not bool:
+        raise GatewayError("Set allow_issues to true or false in the local configuration.")
     config["private_key"] = (path.parent / config["private_key"]).resolve()
     if "workspace" in config:
         config["workspace"] = (path.parent / config["workspace"]).resolve()
@@ -433,6 +438,148 @@ def draft_pull_request(gateway, title, body="", execute=False):
     print("Temporary token revoked.")
 
 
+def issue_writes(gateway):
+    """The configured repository, or a refusal if issue writes are off for this profile."""
+    if gateway.config.get("allow_issues") is not True:
+        raise GatewayError("Issue writes are off for this profile. Set allow_issues = true to use issue and labels.")
+    return gateway.config["repository"]
+
+
+def checked_labels(labels):
+    """Label names, deduplicated case-insensitively, each a plain name GitHub accepts."""
+    names = []
+    for label in labels:
+        if not isinstance(label, str) or not re.fullmatch(LABEL_NAME, label):
+            raise GatewayError(f"Label names use letters, digits, spaces and : _ . - (up to 50 characters): {label!r}")
+        if label.casefold() not in (name.casefold() for name in names):
+            names.append(label)
+    if len(names) > MAX_ISSUE_LABELS:
+        raise GatewayError(f"Use at most {MAX_ISSUE_LABELS} labels on an issue.")
+    return names
+
+
+def read_label_file(path):
+    """A JSON list of {"name", "color", "description"} objects, checked."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError) as error:
+        raise GatewayError("Could not read the label file as UTF-8 JSON.") from error
+    if not isinstance(data, list) or not 1 <= len(data) <= 100:
+        raise GatewayError("The label file must be a JSON list of 1 to 100 labels.")
+    labels = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise GatewayError("Each label needs a name, a color and a description.")
+        name = checked_labels([entry.get("name")])[0]
+        color = str(entry.get("color", "")).removeprefix("#")
+        description = entry.get("description", "")
+        if not re.fullmatch(r"[0-9a-fA-F]{6}", color):
+            raise GatewayError(f"Label {name!r} needs a six-digit hex color.")
+        if not isinstance(description, str) or len(description) > 100 or "\n" in description:
+            raise GatewayError(f"Label {name!r} needs a single-line description of up to 100 characters.")
+        labels.append({"name": name, "color": color.lower(), "description": description})
+    if len({label["name"].casefold() for label in labels}) != len(labels):
+        raise GatewayError("The label file names the same label twice.")
+    return labels
+
+
+def label_exists(gateway, repository, name, token):
+    try:
+        gateway.request("GET", f"/repos/{repository}/labels/{quote(name, safe='')}", token)
+    except GatewayError as error:
+        if "HTTP 404 " in str(error):
+            return False
+        raise
+    return True
+
+
+def check_issue_repository(gateway, repository, token):
+    info = gateway.request("GET", f"/repos/{repository}", token)
+    if info["full_name"].casefold() != repository.casefold():
+        raise GatewayError("GitHub reported a different repository.")
+
+
+def open_issue_titled(gateway, repository, actor, title, token):
+    """An open issue (not a pull request) this App opened with exactly this title, if any."""
+    for page in range(1, 6):
+        batch = gateway.request("GET", f"/repos/{repository}/issues", token, params={
+            "state": "open", "creator": actor, "per_page": 100, "page": page})
+        for item in batch:
+            if ("pull_request" not in item and item.get("title") == title
+                    and item["user"]["login"].casefold() == actor.casefold()):
+                return item
+        if len(batch) < 100:
+            return None
+    raise GatewayError("Too many open issues to check for a duplicate. Review them on GitHub.")
+
+
+def create_issue(gateway, title, body="", labels=(), execute=False):
+    repository = issue_writes(gateway)
+    title = title.strip()
+    if not title or "\n" in title or "\r" in title or len(title) > 256:
+        raise GatewayError("Use a single-line issue title of up to 256 characters.")
+    if len(body) > 60000:
+        raise GatewayError("The issue description is too long.")
+    labels = checked_labels(labels)
+    actor = f"{gateway.config['app_slug']}[bot]"
+    print(f"Repository: {repository}")
+    print(f"App: {actor}")
+    print(f"Issue: {title}")
+    print(f"Labels: {', '.join(labels) if labels else '(none)'}")
+    if body:
+        print(body)
+    if not execute:
+        print("Local preview only. Use --execute to approve the issue in a terminal.")
+        return
+    if not approve(f"ISSUE {repository}", "Issue"):
+        return
+    with gateway.installation_token(ISSUE_SCOPES) as token:
+        check_issue_repository(gateway, repository, token)
+        existing = open_issue_titled(gateway, repository, actor, title, token)
+        if existing:
+            print(f"Already open: https://github.com/{repository}/issues/{existing['number']}")
+        else:
+            missing = [label for label in labels if not label_exists(gateway, repository, label, token)]
+            if missing:
+                raise GatewayError("These labels don't exist yet: " + ", ".join(missing)
+                                   + ". Create them first with the labels command.")
+            created = gateway.request("POST", f"/repos/{repository}/issues", token, json={
+                "title": title, "body": body, "labels": labels})
+            number = created.get("number")
+            if (type(number) is not int or number < 1 or "pull_request" in created
+                    or created.get("title") != title
+                    or created.get("user", {}).get("login", "").casefold() != actor.casefold()):
+                raise GatewayError("The issue on GitHub doesn't match this request. Check it there.")
+            print(f"Created issue: https://github.com/{repository}/issues/{number}")
+    print("Temporary token revoked.")
+
+
+def create_labels(gateway, labels, execute=False):
+    """Create the labels that don't exist yet. Labels already on GitHub are never changed."""
+    repository = issue_writes(gateway)
+    print(f"Repository: {repository}")
+    print(f"App: {gateway.config['app_slug']}[bot]")
+    for label in labels:
+        print(f"  {label['name']}  #{label['color']}  {label['description']}")
+    if not execute:
+        print("Local preview only. Use --execute to approve in a terminal. Existing labels are never changed.")
+        return
+    if not approve(f"LABELS {repository} {len(labels)}", "Labels"):
+        return
+    created = 0
+    with gateway.installation_token(ISSUE_SCOPES) as token:
+        check_issue_repository(gateway, repository, token)
+        for label in labels:
+            if label_exists(gateway, repository, label["name"], token):
+                continue
+            made = gateway.request("POST", f"/repos/{repository}/labels", token, json=label)
+            if made.get("name") != label["name"]:
+                raise GatewayError(f"GitHub didn't create the label {label['name']!r} as asked.")
+            created += 1
+    print(f"Created {created} label(s); {len(labels) - created} already existed and were left as they are.")
+    print("Temporary token revoked.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Path to settings.local.toml")
@@ -453,6 +600,14 @@ def main():
     draft.add_argument("--title", required=True)
     draft.add_argument("--body-file", type=Path, help="Read the description from a UTF-8 file")
     draft.add_argument("--execute", action="store_true", help="Ask for interactive draft PR approval")
+    issue = commands.add_parser("issue", help="Preview or approve an issue in the configured repository")
+    issue.add_argument("--title", required=True)
+    issue.add_argument("--body-file", type=Path, help="Read the description from a UTF-8 file")
+    issue.add_argument("--label", action="append", default=[], help="An existing label (repeatable)")
+    issue.add_argument("--execute", action="store_true", help="Ask for interactive issue approval")
+    labels = commands.add_parser("labels", help="Preview or approve creating missing labels from a JSON file")
+    labels.add_argument("--file", type=Path, required=True, help='JSON list of {"name", "color", "description"}')
+    labels.add_argument("--execute", action="store_true", help="Ask for interactive label approval")
     wb = commands.add_parser("workbench", help="Start the local-only Workbench web UI")
     wb.add_argument("--workbench-config", type=Path, default=Path("workbench.local.toml"),
                     help="Path to workbench.local.toml (falls back to demo mode if absent)")
@@ -498,6 +653,11 @@ def main():
         elif args.command == "draft-pr":
             body = args.body_file.read_text(encoding="utf-8") if args.body_file else ""
             draft_pull_request(gateway, args.title, body, args.execute)
+        elif args.command == "issue":
+            body = args.body_file.read_text(encoding="utf-8").strip() if args.body_file else ""
+            create_issue(gateway, args.title, body, args.label, args.execute)
+        elif args.command == "labels":
+            create_labels(gateway, read_label_file(args.file), args.execute)
         else:
             for line in sys.stdin.buffer:
                 try:

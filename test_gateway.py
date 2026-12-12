@@ -14,8 +14,9 @@ from git_identity import Identity, IdentityError, apply_identity, plan_identity
 from git_push import PushError, plan_push, private_path, touches_workflows
 from workbench_core import adapters as wb_adapters, server as wb_server
 from workbench_core.store import Store as WorkbenchStore
-from workforce_gateway import (CI_SCOPES, DRAFT_SCOPES, METADATA_SCOPE, PUSH_SCOPES, GatewayError, GitHub,
-                               SCOPES, configure_git, draft_pull_request, push_branch, read_config, rpc)
+from workforce_gateway import (CI_SCOPES, DRAFT_SCOPES, ISSUE_SCOPES, METADATA_SCOPE, PUSH_SCOPES, GatewayError,
+                               GitHub, SCOPES, configure_git, create_issue, create_labels, draft_pull_request,
+                               push_branch, read_config, read_label_file, rpc)
 
 
 class ReadGatewayTests(unittest.TestCase):
@@ -498,6 +499,134 @@ allow_push = "yes"
 """
         with patch.object(Path, "open", mock_open(read_data=settings)):
             with self.assertRaisesRegex(GatewayError, "allow_push"):
+                read_config(Path("settings.local.toml"))
+
+
+class IssueTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {"repository": REPOSITORY, "app_slug": "example-reader", "allow_issues": True}
+
+    def gateway(self, responses=()):
+        gateway = GitHub(self.config)
+        self.addCleanup(gateway.http.close)
+        gateway.request = Mock(side_effect=list(responses))
+        gateway.installation_token = Mock()
+        gateway.installation_token.return_value.__enter__ = Mock(return_value="mock-token")
+        gateway.installation_token.return_value.__exit__ = Mock(return_value=False)
+        return gateway
+
+    def issue(self, **changes):
+        issue = {"number": 12, "title": "Something broke", "user": {"login": "example-reader[bot]"}}
+        issue.update(changes)
+        return issue
+
+    def run_issue(self, gateway, labels=(), title="Something broke"):
+        with patch("sys.stdin.isatty", return_value=True), \
+                patch("builtins.input", return_value=f"ISSUE {REPOSITORY}"), patch("builtins.print") as printed:
+            create_issue(gateway, title, "Body", labels, execute=True)
+        return " ".join(str(c.args[0]) for c in printed.call_args_list)
+
+    def label_file(self, data):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "labels.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_issue_writes_are_off_unless_the_profile_allows_them(self):
+        self.config["allow_issues"] = False
+        gateway = self.gateway()
+        for action in (lambda: create_issue(gateway, "T", "", (), True),
+                       lambda: create_labels(gateway, [{"name": "a", "color": "ffffff", "description": ""}], True)):
+            with self.assertRaisesRegex(GatewayError, "allow_issues"):
+                action()
+        gateway.installation_token.assert_not_called()
+
+    def test_preview_and_refused_approval_ask_for_no_token(self):
+        gateway = self.gateway()
+        with patch("builtins.print"):
+            create_issue(gateway, "Something broke", "Body", ["type:bug"])
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="ISSUE no"):
+                create_issue(gateway, "Something broke", "Body", ["type:bug"], execute=True)
+        gateway.installation_token.assert_not_called()
+
+    def test_issue_is_created_with_issues_scope_and_labels(self):
+        gateway = self.gateway([{"full_name": REPOSITORY}, [], {"name": "type:bug"}, self.issue()])
+        output = self.run_issue(gateway, ["type:bug", "TYPE:BUG"])
+        gateway.installation_token.assert_called_once_with(ISSUE_SCOPES)
+        method, path = gateway.request.call_args.args[:2]
+        self.assertEqual((method, path), ("POST", f"/repos/{REPOSITORY}/issues"))
+        self.assertEqual(gateway.request.call_args.kwargs["json"]["labels"], ["type:bug"])
+        self.assertIn(f"Created issue: https://github.com/{REPOSITORY}/issues/12", output)
+
+    def test_open_issue_with_the_same_title_is_reported_not_duplicated(self):
+        gateway = self.gateway([{"full_name": REPOSITORY}, [self.issue()]])
+        self.assertIn("Already open", self.run_issue(gateway))
+        self.assertNotIn("POST", [c.args[0] for c in gateway.request.call_args_list])
+
+    def test_pull_requests_with_the_same_title_are_not_duplicates(self):
+        pr = self.issue(pull_request={"url": "x"})
+        gateway = self.gateway([{"full_name": REPOSITORY}, [pr], self.issue()])
+        self.assertIn("Created issue", self.run_issue(gateway))
+
+    def test_missing_labels_stop_before_anything_is_created(self):
+        gateway = self.gateway([{"full_name": REPOSITORY}, [], GatewayError("GitHub returned HTTP 404 for GET x.")])
+        with self.assertRaisesRegex(GatewayError, "don't exist yet: type:bug"):
+            self.run_issue(gateway, ["type:bug"])
+        self.assertNotIn("POST", [c.args[0] for c in gateway.request.call_args_list])
+
+    def test_a_mismatched_created_issue_is_reported(self):
+        gateway = self.gateway([{"full_name": REPOSITORY}, [], self.issue(user={"login": "someone"})])
+        with self.assertRaisesRegex(GatewayError, "doesn't match"):
+            self.run_issue(gateway)
+
+    def test_title_and_label_names_are_checked(self):
+        with self.assertRaisesRegex(GatewayError, "single-line"):
+            create_issue(self.gateway(), "Two\nlines")
+        with self.assertRaisesRegex(GatewayError, "Label names"):
+            create_issue(self.gateway(), "Fine", "", ["no/slash"])
+        with self.assertRaisesRegex(GatewayError, "at most 10"):
+            create_issue(self.gateway(), "Fine", "", [f"l{i}" for i in range(11)])
+
+    def test_labels_creates_only_the_missing_ones(self):
+        labels = read_label_file(self.label_file([
+            {"name": "type:bug", "color": "#D73A4A", "description": "Something works wrong"},
+            {"name": "sev:polish", "color": "f9d0c4", "description": "A small nicety"}]))
+        self.assertEqual(labels[0]["color"], "d73a4a")
+        gateway = self.gateway([{"full_name": REPOSITORY}, {"name": "type:bug"},
+                                GatewayError("GitHub returned HTTP 404 for GET x."), {"name": "sev:polish"}])
+        with patch("sys.stdin.isatty", return_value=True), \
+                patch("builtins.input", return_value=f"LABELS {REPOSITORY} 2"), patch("builtins.print") as printed:
+            create_labels(gateway, labels, execute=True)
+        gateway.installation_token.assert_called_once_with(ISSUE_SCOPES)
+        posts = [c for c in gateway.request.call_args_list if c.args[0] == "POST"]
+        self.assertEqual([c.kwargs["json"]["name"] for c in posts], ["sev:polish"])
+        self.assertIn("Created 1 label(s); 1 already existed", " ".join(str(c.args[0]) for c in printed.call_args_list))
+
+    def test_label_file_is_checked(self):
+        for data, message in (([], "1 to 100"), ([{"name": "a", "color": "red", "description": ""}], "hex color"),
+                              ([{"name": "a", "color": "ffffff", "description": "x"},
+                                {"name": "A", "color": "ffffff", "description": "y"}], "same label twice")):
+            with self.assertRaisesRegex(GatewayError, message):
+                read_label_file(self.label_file(data))
+
+    def test_issue_commands_are_not_mcp_tools(self):
+        listed = rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.gateway())
+        self.assertEqual([t["name"] for t in listed["result"]["tools"]],
+                         ["pull_request_status", "default_branch_status"])
+
+    def test_allow_issues_must_be_a_boolean(self):
+        settings = b"""
+[github]
+repository = "example-org/first"
+app_slug = "example-reader"
+app_id = 123
+installation_id = 456
+private_key = "first.pem"
+allow_issues = 1
+"""
+        with patch.object(Path, "open", mock_open(read_data=settings)):
+            with self.assertRaisesRegex(GatewayError, "allow_issues"):
                 read_config(Path("settings.local.toml"))
 
 

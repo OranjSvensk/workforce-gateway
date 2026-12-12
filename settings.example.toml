@@ -10,3 +10,5 @@ workspace = "../example-repository"
 default_branch = "main"
 # Writes stay off unless this is true: push and draft-pr also need workspace and default_branch.
 allow_push = false
+# Issue writes stay off unless this is true: issue and labels need the App's Issues write permission.
+allow_issues = false
