@@ -26,7 +26,7 @@ Workforce Gateway is a local command-line tool and MCP server for reading a GitH
 
 | Change | |
 | :--- | :--- |
-| `issue` and `labels` commands | this PR |
+| `issue` and `labels` commands | #9 |
 | Commit attribution check works for any repository owner | #7 |
 | CI accepts the co-author line GitHub adds when squash-merging a bot's pull request | #6 |
 | Commit attribution check added to CI | #5 |
