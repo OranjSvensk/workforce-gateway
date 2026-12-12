@@ -8,9 +8,9 @@
 
 # Workforce Gateway
 
-Workforce Gateway is a local command-line tool and MCP server for reading a GitHub pull request and the CI signals visible on its head commit. With a profile's explicit opt-in, the command line can also push a feature branch and open a draft pull request, each after approval typed in a terminal. Each named profile selects one GitHub App installation and repository. Each running server stays bound to that profile. An **OranjWorks** project.
+Workforce Gateway is a local command-line tool and MCP server for reading a GitHub pull request and the CI signals visible on its head commit. With a profile's explicit opt-in, the command line can also push a feature branch, open a draft pull request, and open issues with labels, each after approval typed in a terminal. Each named profile selects one GitHub App installation and repository. Each running server stays bound to that profile. An **OranjWorks** project.
 
-## Status (2026-12-06, version 0.5.0)
+## Status (2026-12-12, version 0.7.0)
 
 | Area | State |
 | :--- | :--- |
@@ -19,12 +19,14 @@ Workforce Gateway is a local command-line tool and MCP server for reading a GitH
 | Default-branch fetch | **Done.** Read-only, fast-forward-only refresh of the cached origin ref, after typed approval. |
 | Commit identity | **Done.** `configure-git` sets a checkout to commit as the App's bot account, per worktree. |
 | Feature-branch push and draft PRs | **Done.** Opt-in per profile, typed approval, scoped short-lived tokens, and private-file checks before anything leaves the machine. |
-| CI | **Done.** 36 unit tests on Python 3.11 and 3.12, a private-file check, a commit-attribution check and a full-history secret scan on every pull request and push to `main`. |
+| Issues and labels | **Done.** `issue` opens an issue with existing labels; `labels` creates missing labels from a JSON file. Opt-in per profile with `allow_issues`, typed approval, Issues-only tokens. |
+| CI | **Done.** 53 unit tests on Python 3.11 and 3.12, a private-file check, a commit-attribution check and a full-history secret scan on every pull request and push to `main`. |
 
 ### Recent changes
 
 | Change | |
 | :--- | :--- |
+| `issue` and `labels` commands | this PR |
 | Commit attribution check works for any repository owner | #7 |
 | CI accepts the co-author line GitHub adds when squash-merging a bot's pull request | #6 |
 | Commit attribution check added to CI | #5 |
@@ -44,6 +46,8 @@ Workforce Gateway is a local command-line tool and MCP server for reading a GitH
 | `configure-git` | Preview, then save, the App's bot identity in a checkout | Local Git settings only | No |
 | `push` | Preview, then approve, a push of the checked-out feature branch | GitHub branch | No |
 | `draft-pr` | Preview, then approve, a draft PR for the pushed branch | GitHub pull request | No |
+| `issue` | Preview, then approve, an issue with existing labels | GitHub issue | No |
+| `labels` | Preview, then approve, creating the missing labels from a JSON file | GitHub labels | No |
 
 ## Setup
 
@@ -107,6 +111,22 @@ Rerun either command with `--execute`. It asks you to type `PUSH <repository> <b
 
 Both revoke their token when they finish or fail.
 
+## Open issues and create labels
+
+Issue writes are off until a profile sets `allow_issues = true`, and the App needs Issues write. Preview first:
+
+```text
+workforce-gateway --config settings.local.toml --profile example labels --file labels.json
+workforce-gateway --config settings.local.toml --profile example issue --title "Something broke" --body-file issue.md --label type:bug --label sev:polish
+```
+
+Rerun with `--execute`. It asks you to type `LABELS <repository> <count>` or `ISSUE <repository>` in an interactive terminal; anything else cancels before a token exists.
+
+- **Labels** reads a JSON list of `{"name", "color", "description"}` objects (six-digit hex colors, single-line descriptions) and creates only the labels the repository doesn't have yet. Labels already on GitHub are never changed.
+- **Issue** accepts up to 10 labels, all of which must already exist, so a typo can't create a stray label. If the App already has an open issue with the same title, it reports that one instead of opening another, and it checks that the issue GitHub returns was opened by the App with that title.
+
+Both use a token limited to Metadata read and Issues write, and revoke it when they finish or fail.
+
 ## Local Workbench
 
 Run a local-only browser office UI for read-only planning chats, roundtable Meeting Room brainstorming (agenda, 1-round sequential discussion, summary), at-a-glance desk Git strips and diff inspection, multi-workspace Art Wall & pixel/metadata Lightbox inspector (1×–16× zoom/pan, nearest-neighbor toggle, 3×3 tile seam preview, side-by-side A/B compare, paired `.md`/`.json` brief viewer, pure-stdlib PNG pixel & C2PA metadata audit), provider token usage meters, a 20-week local Git contributions heatmap, setup health pills, and CI status cards. Try it right away in offline demo mode with no configuration file:
@@ -126,7 +146,7 @@ The Workbench server binds only to `127.0.0.1`, guards every write endpoint with
 ## Security model
 
 - All credentials remain in the operator's local environment. Every command uses a short-lived installation token scoped to one repository and the fewest permissions it needs, and revokes it when done.
-- The MCP server exposes read tools only. `fetch`, `configure-git`, `push`, `draft-pr` and `workbench` are command-line only, and every write needs approval typed in an interactive terminal.
+- The MCP server exposes read tools only. `fetch`, `configure-git`, `push`, `draft-pr`, `issue`, `labels` and `workbench` are command-line only, and every write needs approval typed in an interactive terminal.
 - An operator who gives an agent unrestricted access to the same local account needs separate operating-system isolation for the private key.
 
 ## Development
